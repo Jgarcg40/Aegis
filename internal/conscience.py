@@ -19,11 +19,15 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
+from internal.flagspec import clean_flags
+
 FIRST_REVIEW_S = 20 * 60
 TIGHT_S = 12 * 60
 STRETCH_S = 20 * 60
 AFTER_CUT_S = 15 * 60
 RETRY_S = 5 * 60
+# Reintento del juez caído: 5, 10, 20 min; no pasa de 20.
+RETRY_MAX_S = 20 * 60
 LLM_TIMEOUT_S = 90
 HARNESS_REVIEW_S = 180
 CONSOLE_CHARS = 24_000
@@ -53,8 +57,7 @@ CUT_NAME = ".conscience-cut"
 PAUSE_NAME = ".conscience-pause"
 CUT_STEER = (
     "Sesión nueva tras un atasco. No reinicies ni rehagas lo ya cubierto.\n"
-    "Sigue solo RESUME.md. No abras STATE.md, BRIEF.md, PIVOT.md ni engagement.json.\n"
-    "No leas findings/*.json.\n"
+    "El estado está en RESUME.md, STATE.md, engagement.json y findings/.\n"
     "No repitas el último tipo de trabajo; cambia de capa o de tipo de ejecutor. "
     "Que un ejecutor falle no cierra el plano.\n"
 )
@@ -260,6 +263,12 @@ def run_start_ts(out_dir: Path) -> float:
         return out_dir.stat().st_mtime if out_dir.is_dir() else _now()
 
 
+def retry_delay(fail_n: int) -> int:
+    """Espera tras el fallo nº fail_n (1 = primero). Crece hasta RETRY_MAX_S."""
+    n = max(1, int(fail_n))
+    return min(RETRY_S * (2 ** min(n - 1, 8)), RETRY_MAX_S)
+
+
 def next_delay(verdict: str, progressed: bool) -> int:
     if verdict == "stuck":
         return AFTER_CUT_S
@@ -361,7 +370,7 @@ def pack_state(out_dir: Path) -> dict[str, Any]:
         "phase": st.get("phase"),
         "layer": st.get("layer"),
         "current": (st.get("graph") or {}).get("current") if isinstance(st.get("graph"), dict) else "",
-        "flags": st.get("flags") or [],
+        "flags": clean_flags(out_dir, st),
         "access": st.get("access") or [],
         "creds": [
             {k: c.get(k) for k in ("user", "type", "role", "via") if c.get(k)}
@@ -828,7 +837,7 @@ def fail_detail(raw: str, blocked: bool) -> str:
     if "permission denied" in low or "eacces" in low:
         return "el juez no pudo escribir su sesión"
     one = re.sub(r"\s+", " ", blob)
-    if "stuck" not in blob:
+    if not _json_objects(blob):
         return ("el juez no devolvió JSON: " + one[:160]).strip()
     return "sin veredicto"
 
@@ -887,17 +896,29 @@ def provider_blocked(text: str) -> bool:
     return False
 
 
-def parse_verdict(text: str) -> dict[str, Any]:
+def _as_bool(val: Any) -> bool:
+    """bool("false") es True: un "stuck": "false" del juez cortaba el turno."""
+    if isinstance(val, str):
+        return val.strip().lower() in {"true", "yes", "si", "sí", "1"}
+    return bool(val)
+
+
+def verdict_object(text: str) -> dict[str, Any] | None:
+    """Último objeto JSON con clave stuck. None = el juez no dio veredicto
+    (la palabra «stuck» en prosa no cuenta)."""
     raw = (text or "").strip()
     if raw.startswith("```"):
         raw = raw.split("\n", 1)[-1]
         if raw.endswith("```"):
             raw = raw[: raw.rfind("```")]
-    data = None
     for obj in reversed(_json_objects(raw)):
         if "stuck" in obj:
-            data = obj
-            break
+            return obj
+    return None
+
+
+def parse_verdict(text: str) -> dict[str, Any]:
+    data = verdict_object(text)
     if data is None:
         return _empty_verdict()
     routes = data.get("routes") or []
@@ -906,9 +927,10 @@ def parse_verdict(text: str) -> dict[str, Any]:
     issues = data.get("issues") or []
     if not isinstance(issues, list):
         issues = []
+    stuck = _as_bool(data.get("stuck"))
     return {
-        "stuck": bool(data.get("stuck")),
-        "kind": str(data.get("kind") or ("stall" if data.get("stuck") else "ok")),
+        "stuck": stuck,
+        "kind": str(data.get("kind") or ("stall" if stuck else "ok")),
         "what": str(data.get("what") or "").strip()[:WHAT_MAX],
         "why": str(data.get("why") or "").strip()[:WHY_MAX],
         "routes": [str(r).strip()[:ROUTE_MAX] for r in routes if str(r).strip()][:ROUTE_N],
@@ -975,9 +997,8 @@ def visible_message(verdict: dict[str, Any], action: str) -> str:
         return f"AVISA ({verdict.get('kind') or 'repeat'}). {what}\n\n{brief}"
     if action == "refuse":
         return (
-            "SALVAGUARDA. Sesión nueva. No abras BRIEF.md, STATE.md ni findings/*.json. "
-            "Sigue RESUME.md. Si hay hold=, es usuario y vía (no contraseña); "
-            "úsalo. No abras un servicio nuevo."
+            "SALVAGUARDA del proveedor: el turno se cortó. Sesión nueva; el estado "
+            "está en RESUME.md, STATE.md, engagement.json y findings/."
         )
     return brief
 
@@ -1001,7 +1022,7 @@ def note_refuse_turn(out_dir: Path) -> bool:
         "stuck": True,
         "kind": "refuse",
         "what": f"El turno cerró por salvaguarda del proveedor ({n}).",
-        "why": "No reinyectar el mensaje flagged ni recap ofensivo.",
+        "why": "Respaldo si lo hay; si no, pausa.",
         "routes": [],
     }
     emit_console(out_dir, verdict, "refuse")
@@ -1105,10 +1126,41 @@ def write_backend(
     return dest
 
 
+_BACKUP_HARNESSES = frozenset({"claude", "codex", "cursor", "opencode"})
+# Va como un argumento más (sin shell): basta con que no empiece por «-» ni lleve espacios.
+_BACKUP_MODEL_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._:/@\[\]-]{0,120}$")
+
+
+def active_backup(out_dir: Path) -> tuple[str, str] | None:
+    """(harness, modelo) del respaldo si el run ya pasó a él. El entrypoint deja
+    `.backup-used` («fecha harness modelo») y lo borra al volver al principal.
+    Está en out/, que el contenedor puede escribir: solo vale un harness conocido."""
+    try:
+        parts = (Path(out_dir) / ".backup-used").read_text(encoding="utf-8", errors="replace").split()
+    except OSError:
+        return None
+    if len(parts) < 3:
+        return None
+    harness, model = parts[1].strip().lower(), parts[2].strip()
+    if harness not in _BACKUP_HARNESSES or not _BACKUP_MODEL_RE.match(model):
+        return None
+    return harness, model
+
+
 def load_run_backend(out_dir: Path | None) -> dict[str, Any]:
-    """Harness + modelo del run (el mismo que el agente). No un modelo 'barato' aparte."""
+    """Harness + modelo activos del run (el respaldo si ya pasó a él; si no, el
+    principal), para que el juez use la misma cuenta que el agente. Binarios y
+    homes salen de `.conscience-backend.json`, que escribe el host."""
     if out_dir is None:
         return {}
+    cfg = _primary_backend(Path(out_dir))
+    bak = active_backup(Path(out_dir)) if cfg else None
+    if bak:
+        cfg = {**cfg, "harness": bak[0], "model": bak[1]}
+    return cfg
+
+
+def _primary_backend(out_dir: Path) -> dict[str, Any]:
     cfg = _read_json(Path(out_dir) / ".conscience-backend.json")
     if cfg.get("harness") and cfg.get("model"):
         return cfg
@@ -1117,7 +1169,7 @@ def load_run_backend(out_dir: Path | None) -> dict[str, Any]:
     model = str(cfg.get("model") or meta.get("model") or "")
     if not harness and model:
         low = model.lower()
-        if any(x in low for x in ("claude", "anthropic", "opus", "sonnet", "haiku")):
+        if any(x in low for x in ("claude", "anthropic", "opus", "sonnet", "haiku", "fable", "mythos")):
             harness = "claude"
         elif any(x in low for x in ("codex", "gpt-5")):
             harness = "codex"
@@ -1217,7 +1269,7 @@ def _call_harness_prompt(
     harness: str = "",
 ) -> str:
     cfg = load_run_backend(out_dir)
-    # Override opcional (modelo/harness de relevo) para reintentar si el principal refusa.
+    # Override opcional (modelo/harness de respaldo) para reintentar si el principal se corta.
     if model:
         cfg = {**cfg, "model": model}
     if harness:
@@ -1676,11 +1728,13 @@ def tick_conscience(out_dir: Path, *, now: float | None = None, llm: Any = None)
     result["ran"] = True
     blocked = provider_blocked(raw or "")
     verdict = parse_verdict(raw or "")
-    has_verdict = "stuck" in (raw or "")
+    has_verdict = verdict_object(raw or "") is not None
     # Tope/salvaguarda del juez (o eco del agente): no es atasco. El persist
     # ya espera o releva. Sin consola.
     if blocked and not has_verdict:
-        meta["next_ts"] = now + RETRY_S
+        meta["fail_n"] = int(meta.get("fail_n") or 0) + 1
+        meta["last_error"] = fail_detail(raw or "", True)
+        meta["next_ts"] = now + retry_delay(meta["fail_n"])
         save_meta(out_dir, meta)
         result["action"] = "retry"
         return result
@@ -1688,10 +1742,11 @@ def tick_conscience(out_dir: Path, *, now: float | None = None, llm: Any = None)
         why = fail_detail(raw or "", False)
         meta["fail_n"] = int(meta.get("fail_n") or 0) + 1
         meta["last_error"] = why
-        meta["next_ts"] = now + RETRY_S
+        wait = retry_delay(meta["fail_n"])
+        meta["next_ts"] = now + wait
         meta["console_off"] = new_off
         save_meta(out_dir, meta)
-        _logc(out_dir, f"conciencia: {why}; reintento en 5 min (no corto)")
+        _logc(out_dir, f"conciencia: {why}; reintento en {wait // 60} min (no corto)")
         result["action"] = "retry"
         return result
     prev = meta.get("progress") or {}

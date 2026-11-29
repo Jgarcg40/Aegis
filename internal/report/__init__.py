@@ -144,13 +144,17 @@ def apply_agent_close_prose(out_dir: Path) -> bool:
     return True
 
 
-def _rescue_backend(out_dir: Path) -> tuple[str, str]:
-    """(modelo, harness) del relevo del run, para reintentar la redacción si el principal
-    refusa. Vacío si no hay relevo configurado."""
+def _backup_backend(out_dir: Path) -> tuple[str, str]:
+    """(modelo, harness) del respaldo del run para reintentar la redacción si el
+    principal la corta. Vacío si no hay respaldo."""
     meta = _read_json(out_dir / "meta.json")
     if not isinstance(meta, dict):
         return "", ""
-    return str(meta.get("rescue_model") or "").strip(), str(meta.get("rescue_harness") or "").strip()
+    model = str(meta.get("backup_model") or "").strip()
+    harness = str(meta.get("backup_harness") or "").strip()
+    if not model:
+        return "", ""
+    return model, harness
 
 
 _PACK_CMD_HINT = (
@@ -240,7 +244,9 @@ def _prose_pack(out_dir: Path, findings: list[dict]) -> str:
             lines.append(raw[:6000])
     eng = _read_json(out_dir / "engagement.json")
     if isinstance(eng, dict):
-        flags = [f for f in (eng.get("flags") or []) if isinstance(f, dict) and f.get("value")]
+        from internal.flagspec import clean_flags
+
+        flags = clean_flags(out_dir, eng)
         if flags:
             lines.append("FLAGS CTF YA EN DISCO (no inventes otras):")
             for fl in flags:
@@ -341,7 +347,7 @@ def polish_report_prose(
     *,
     llm: Any = None,
 ) -> bool:
-    """El modelo del run (o el relevo) redacta ejecutivo y narrativa. El resto no se toca."""
+    """El modelo del run (o el respaldo) redacta ejecutivo y narrativa. El resto no se toca."""
     from internal.flagspec import _parse_json_obj, _skip_live_llm
 
     path = out_dir / "report.md"
@@ -390,13 +396,12 @@ def polish_report_prose(
         extra["max_tokens"] = 8000
     exec_txt, narr_txt, cards = _invoke(fn, **extra)
     if not exec_txt and not narr_txt and llm is None:
-        # El principal (p. ej. Opus 4.8) puede refusar la redacción por su filtro cyber.
-        # Reintenta con el modelo de RELEVO del run (Sonnet), que documenta sin refusar.
-        rescue, rescue_h = _rescue_backend(out_dir)
-        if rescue:
+        # Si el principal no redacta, la misma regla que en el run: el respaldo, si lo hay.
+        backup, backup_h = _backup_backend(out_dir)
+        if backup:
             from internal.conscience import call_llm_text as _cllm
 
-            exec_txt, narr_txt, cards = _invoke(_cllm, model=rescue, harness=rescue_h, max_tokens=8000)
+            exec_txt, narr_txt, cards = _invoke(_cllm, model=backup, harness=backup_h, max_tokens=8000)
     if not exec_txt and not narr_txt:
         return False
     if exec_txt:

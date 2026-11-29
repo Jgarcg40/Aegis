@@ -12,7 +12,7 @@ from pathlib import Path
 
 from internal.config import ROOT, Config
 from internal.inbox import INBOX_MOUNT
-from internal.models import ResolvedModel, rescue_env, rewrite_loopback_for_bridge
+from internal.models import ResolvedModel, rewrite_loopback_for_bridge
 
 CONTAINER_PREFIX = "aegis-run-"
 
@@ -124,9 +124,6 @@ def start(
     continue_prompt: str = "",
     backup_harness: str = "",
     backup_resolved: ResolvedModel | None = None,
-    rescue_model: str = "",
-    rescue_harness: str = "",
-    rescue_resolved: ResolvedModel | None = None,
     quiet: bool = False,
     host_tools: Path | None = None,
     timeout_s: float = 0,
@@ -171,16 +168,14 @@ def start(
         "AEGIS_HOST_UID": str(os.getuid()),
         "AEGIS_HOST_GID": str(os.getgid()),
     }
-    if not smoke:
-        env.update(rescue_env(harness, resolved, rescue_model, rescue_harness))
+    env["AEGIS_PRIMARY_MODEL"] = resolved.opencode_id
+    env["AEGIS_PRIMARY_HARNESS"] = (harness or "opencode").strip().lower()
     if backup_resolved and backup_harness:
         env["AEGIS_BACKUP_MODEL"] = backup_resolved.opencode_id
         env["AEGIS_BACKUP_HARNESS"] = backup_harness
     extras = [resolved]
     if backup_resolved:
         extras.append(backup_resolved)
-    if rescue_resolved:
-        extras.append(rescue_resolved)
     for extra in extras:
         if extra.spec.provider == "xai":
             key = extra.env.get("XAI_API_KEY") or next(iter(extra.env.values()), "")
@@ -195,7 +190,7 @@ def start(
                 val = extra.env.get(key) or os.environ.get(key, "")
                 if val:
                     env[key] = val
-    if harness == "claude" or backup_harness == "claude" or rescue_harness == "claude":
+    if harness == "claude" or backup_harness == "claude":
         env["IS_SANDBOX"] = "1"
         env["CLAUDE_CODE_SANDBOXED"] = "1"
         for key in ("ANTHROPIC_API_KEY", "ANTHROPIC_AUTH_TOKEN", "CLAUDE_CODE_OAUTH_TOKEN"):
@@ -279,7 +274,14 @@ def start(
         args += ["-v", f"{auth_xdg.resolve()}:/tmp/opencode-data:rw"]
     else:
         args += ["--tmpfs", "/tmp/opencode-data:mode=0700,size=512m"]
-    if harness == "codex" or backup_harness == "codex" or rescue_harness == "codex":
+    if harness == "opencode" or backup_harness == "opencode":
+        # El OpenCode de la máquina, que se actualiza cada noche; sin él, el de la imagen.
+        from internal.auth import opencode_bin
+
+        oc = opencode_bin()
+        if oc is not None and oc.resolve().is_file():
+            args += ["-v", f"{oc.resolve()}:/opt/aegis/opencode:ro"]
+    if harness == "codex" or backup_harness == "codex":
         if codex_bin is not None and codex_bin.is_file():
             args += ["-v", f"{codex_bin.resolve()}:/opt/aegis/codex:ro"]
         if codex_code_mode_host is not None and codex_code_mode_host.is_file():
@@ -291,7 +293,7 @@ def start(
             args += ["-v", f"{codex_home.resolve()}:/opt/aegis/codex-home:rw"]
         else:
             args += ["--tmpfs", "/opt/aegis/codex-home:mode=0700,size=128m"]
-    if harness == "claude" or backup_harness == "claude" or rescue_harness == "claude":
+    if harness == "claude" or backup_harness == "claude":
         if claude_bin is not None and claude_bin.is_file():
             args += ["-v", f"{claude_bin.resolve()}:/opt/aegis/claude:ro"]
         if claude_home is not None:
@@ -309,7 +311,7 @@ def start(
                 args += ["--tmpfs", "/tmp/claude-home:mode=0700,size=256m"]
         else:
             args += ["--tmpfs", "/tmp/claude-home:mode=0700,size=256m"]
-    if harness == "cursor" or backup_harness == "cursor" or rescue_harness == "cursor":
+    if harness == "cursor" or backup_harness == "cursor":
         if cursor_dir is not None and cursor_dir.is_dir():
             args += ["-v", f"{cursor_dir.resolve()}:/opt/aegis/cursor-cli:ro"]
         from internal.cursorcli import auth_dir as cursor_auth_dir

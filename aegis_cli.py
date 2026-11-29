@@ -96,22 +96,12 @@ def main(argv: list[str] | None = None) -> int:
     run_p.add_argument(
         "--backup-harness",
         default="",
-        help="harness de respaldo (opencode|codex|claude|cursor). Vacío = sin backup",
+        help="harness de respaldo (opencode|codex|claude|cursor). Vacío = opencode",
     )
     run_p.add_argument(
         "--backup-model",
         default="",
-        help="modelo de respaldo (ej. xai/grok-4.6). Vacío = sin backup",
-    )
-    run_p.add_argument(
-        "--rescue-harness",
-        default="",
-        help="harness de salvaguarda (opencode|codex|claude|cursor). Vacío = el del principal, o el de --rescue-model si va como harness::modelo",
-    )
-    run_p.add_argument(
-        "--rescue-model",
-        default="",
-        help="modelo de salvaguarda (Lanzar). Cualquier modelo: otra sub OpenCode u otro harness (claude::sonnet, --rescue-harness claude). Vacío = default (Grok xAI: 4.3 60s; Claude: sonnet-4-6; Codex: gpt-5.4). El backup no entra aquí",
+        help="modelo de respaldo (ej. xai/grok-4.6): entra si el principal se queda sin crédito o sesión, se cae o lo corta una salvaguarda. Vacío = sin respaldo",
     )
     run_p.add_argument(
         "--ctf",
@@ -226,8 +216,6 @@ def main(argv: list[str] | None = None) -> int:
             persist=not args.no_persist,
             backup_harness=args.backup_harness,
             backup_model=args.backup_model,
-            rescue_model=args.rescue_model,
-            rescue_harness=args.rescue_harness,
             resume=args.resume,
             accounts=list(args.account or []),
             title=args.title,

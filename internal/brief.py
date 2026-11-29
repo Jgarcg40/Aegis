@@ -401,12 +401,9 @@ def initial_prompt(
             return f"Instrucción del operador (obligatoria): {note}\n\n{body}"
         return body
     inbox_bit = " Lee `/run/aegis/inbox` (anexos del operador, solo lectura) antes de planear." if inbox else ""
-    # Opus 4.8: engagement.json/STATE.md tras el primer hallazgo disparan cyber.
-    # Target y avance van en RESUME.md (hechos). No mandar a BRIEF.md.
     body = (
-        f"Target y avance en /run/aegis/out/RESUME.md. Modo {mode}.{inbox_bit} "
-        "No abras STATE.md, BRIEF.md ni engagement.json. "
-        "No leas findings/*.json. "
+        f"Target y avance en /run/aegis/out/RESUME.md (resumen), STATE.md, "
+        f"engagement.json y findings/. Modo {mode}.{inbox_bit} "
         "Empieza ahora. No preguntes. "
         "No te des por terminado mientras quede tiempo y superficie por cubrir: "
         "si crees que acabaste, re-verifica y cubre huecos, "
@@ -431,7 +428,8 @@ def resume_prompt(mode: str, prev_id: str, operator_note: str, *, grok_safe: boo
         return body
     body = (
         f"Sigue el run {prev_id}. No lo reinicies. "
-        f"Usa /run/aegis/out/RESUME.md. No abras STATE.md ni engagement.json. {LANG_LINE}"
+        f"Empieza por /run/aegis/out/RESUME.md; el detalle está en STATE.md, "
+        f"engagement.json y findings/. {LANG_LINE}"
     )
     note = operator_note.strip()
     if note:
@@ -464,10 +462,9 @@ def continuation_prompt(mode: str, *, grok_safe: bool = False, ctf: bool = False
         "No te des por terminado mientras quede tiempo y superficie por cubrir: "
         "encadena varias comprobaciones en el mismo turno; si crees que acabaste, "
         "re-verifica y cubre huecos. Solo el operador decide cuándo parar. "
-        "Si existe /run/aegis/out/RESUME.md, úsalo como único resumen. "
+        "Si existe /run/aegis/out/RESUME.md, empieza por él; el detalle está en "
+        "STATE.md, engagement.json y findings/. "
         "No reescribas RESUME.md. "
-        "No abras STATE.md, BRIEF.md, AGENTS.md ni engagement.json. "
-        "No leas findings/*.json. "
         "Si hay hold=, es usuario y vía (no contraseña): úsalo. "
         "No rehagas ids cubiertos. "
         "Un canal interactivo a la vez; si ese canal cuelga, no abras otro. "

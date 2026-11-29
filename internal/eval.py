@@ -5,7 +5,7 @@ import json
 from pathlib import Path
 from typing import Any
 
-from internal.flagspec import found_count, is_complete, load_contract
+from internal.flagspec import clean_flags, found_count, is_complete, load_contract
 from internal.telemetry import run_elapsed_seconds
 
 from internal.engage import flag_kinds
@@ -48,7 +48,7 @@ def score_run(root: Path) -> dict[str, Any]:
     eng = _read_json(root / "engagement.json")
     contract = load_contract(root)
     ctf = bool(contract.get("enabled") or meta.get("ctf"))
-    kinds = flag_kinds(eng) if isinstance(eng, dict) else set()
+    kinds = flag_kinds({"flags": clean_flags(root, eng)}) if isinstance(eng, dict) else set()
     user = "user" in kinds
     root_flag = "root" in kinds or "admin" in kinds
     if ctf:

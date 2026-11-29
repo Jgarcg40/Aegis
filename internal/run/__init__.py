@@ -58,12 +58,9 @@ from internal.cursorcli import install_dir as cursor_install_dir
 from internal.cursorcli import logged_in as cursor_logged_in
 from internal.cursorcli import wrapper_bin as cursor_wrapper_bin
 from internal.models import (
-    GROK_WARMUP_S,
     HARNESS_IDS,
     ResolvedModel,
-    grok_opencode_warmup,
     opencode_config,
-    resolve_rescue,
     require_credentials,
     resolve_model,
     write_opencode_config,
@@ -115,8 +112,6 @@ class Meta:
     harness: str = "opencode"
     backup_harness: str = ""
     backup_model: str = ""
-    rescue_model: str = ""
-    rescue_harness: str = ""
     resumed_from: str = ""
     title: str = ""
     ctf: bool = False
@@ -591,7 +586,7 @@ def _resolve_for_harness(
     harness = (harness or "opencode").strip().lower()
     if harness not in HARNESS_IDS:
         raise SystemExit(f"harness desconocido: {harness}. Usa opencode, codex, claude o cursor")
-    where = {"backup": "de respaldo", "rescue": "de salvaguarda"}.get(role, "principal")
+    where = "de respaldo" if role == "backup" else "principal"
     if harness == "claude":
         # alias "claude" o vacío → modelo por defecto del yaml, no el literal
         requested = (model_id or model_alias or "").strip()
@@ -727,8 +722,6 @@ def execute(
     persist: bool = True,
     backup_harness: str = "",
     backup_model: str = "",
-    rescue_model: str = "",
-    rescue_harness: str = "",
     resume: str = "",
     accounts: list[str] | None = None,
     title: str = "",
@@ -830,15 +823,6 @@ def execute(
             backup_model = backup_resolved.opencode_id
     else:
         backup_harness = ""
-    dest_h, dest_m = resolve_rescue(harness, resolved, rescue_model, rescue_harness)
-    rescue_harness, rescue_model = dest_h, dest_m
-    rescue_resolved: ResolvedModel | None = None
-    if dest_h and dest_m and dest_h != harness:
-        rescue_resolved = _resolve_for_harness(
-            cfg, dest_h, dest_m, smoke=smoke, role="rescue"
-        )
-        if dest_h == "opencode":
-            rescue_model = rescue_resolved.opencode_id
     timeout_s = parse_duration(timeout)
     cmd_ms = int(parse_duration(cfg.command_timeout) * 1000)
 
@@ -990,19 +974,6 @@ def execute(
     print(f"harness: {harness}")
     print(f"mode:    {mode}{' +mgmt' if exploit_mgmt else ''}")
     print(f"model:   {resolved.opencode_id} ({model_alias})")
-    warm = (
-        grok_opencode_warmup(harness, resolved, warmup_id=rescue_model)
-        if rescue_harness == "opencode"
-        else ""
-    )
-    if warm and not smoke:
-        print(f"warmup:  {warm} → {resolved.opencode_id} @{GROK_WARMUP_S}s")
-    if rescue_model and not smoke:
-        label = f"{rescue_harness}/{rescue_model}" if rescue_harness else rescue_model
-        if warm:
-            print(f"rescue:  {label} (salvaguarda → {GROK_WARMUP_S}s → {resolved.opencode_id})")
-        else:
-            print(f"rescue:  {label} (salvaguarda → ficha → {resolved.opencode_id})")
     if backup_resolved:
         print(f"backup:  {backup_harness}/{backup_resolved.opencode_id}")
     auth_label = {
@@ -1046,33 +1017,22 @@ def execute(
                 and not backup_resolved.env
             ):
                 need_oc_auth = True
-            if (
-                rescue_resolved
-                and rescue_harness == "opencode"
-                and rescue_resolved.auth_via in {"oauth", "api-key"}
-                and not rescue_resolved.env
-            ):
-                need_oc_auth = True
         if need_oc_auth:
             staged = stage_auth(run_id)
-        need_codex = harness == "codex" or backup_harness == "codex" or rescue_harness == "codex"
+        need_codex = harness == "codex" or backup_harness == "codex"
         if need_codex and not smoke:
             staged_cx = stage_codex(run_id)
             if harness == "codex":
                 cx_model = resolved.opencode_id
-            elif rescue_harness == "codex":
-                cx_model = rescue_model
             else:
                 cx_model = backup_resolved.opencode_id
             write_codex_config(staged_cx.home, cx_model)
-        need_cursor = harness == "cursor" or backup_harness == "cursor" or rescue_harness == "cursor"
-        need_claude = harness == "claude" or backup_harness == "claude" or rescue_harness == "claude"
+        need_cursor = harness == "cursor" or backup_harness == "cursor"
+        need_claude = harness == "claude" or backup_harness == "claude"
         if need_claude and not smoke:
             staged_cl = stage_claude(run_id)
             if harness == "claude":
                 cl_model = resolved.opencode_id
-            elif rescue_harness == "claude":
-                cl_model = rescue_model
             else:
                 cl_model = backup_resolved.opencode_id
             write_claude_config(staged_cl.home, cl_model)
@@ -1102,9 +1062,6 @@ def execute(
             continue_prompt=continuation_prompt(mode, grok_safe=grok_safe, ctf=ctf),
             backup_harness=backup_harness,
             backup_resolved=backup_resolved,
-            rescue_model=rescue_model,
-            rescue_harness=rescue_harness,
-            rescue_resolved=rescue_resolved,
             quiet=quiet,
             host_tools=host_tools,
             timeout_s=timeout_s,
@@ -1124,8 +1081,6 @@ def execute(
             harness=harness,
             backup_harness=backup_harness,
             backup_model=backup_resolved.opencode_id if backup_resolved else "",
-            rescue_model=rescue_model,
-            rescue_harness=rescue_harness,
             resumed_from=resume_id,
             title=title,
             ctf=ctf,
@@ -1165,8 +1120,6 @@ def execute(
                 "harness": harness,
                 "backup_harness": backup_harness,
                 "backup_model": backup_resolved.opencode_id if backup_resolved else "",
-                "rescue_model": rescue_model,
-                "rescue_harness": rescue_harness,
             },
         )
         sidecar = Sidecar(

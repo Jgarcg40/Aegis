@@ -10,7 +10,7 @@ from typing import Any
 MAX_TEXT = 800
 MAX_SPEECH = 32_000
 MAX_ROWS = 12_000
-CMD_DETAIL = 360  # igual que formatOpevent en app.js
+CMD_DETAIL = 360  # igual que formatOpevent en js/console.js
 _SPEECH = frozenset({"c-agent", "c-conscience", "c-guard"})
 _CYBER_NOISE = re.compile(
     r"safeguards flagged|cyber-related safeguards|api_refusal_category|"
@@ -62,7 +62,7 @@ def _clip(text: str, n: int = MAX_TEXT, *, keep_breaks: bool = False) -> str:
 
 
 def _strip_agent_md(s: str) -> str:
-    """Misma limpieza que stripAgentMd en app.js."""
+    """Misma limpieza que stripAgentMd en js/console.js."""
     t = str(s or "")
     t = re.sub(r"\*\*([^*]+)\*\*", r"\1", t)
     t = re.sub(r"__([^_]+)__", r"\1", t)
@@ -152,7 +152,7 @@ def _with_model(row: dict[str, str], model: str) -> dict[str, str]:
 
 
 def _classify_plain(text: str) -> str:
-    """Misma idea que classifyRaw en app.js (sin el extra CTF de la UI)."""
+    """Misma idea que classifyRaw en js/console.js (sin el extra CTF de la UI)."""
     t = text.strip()
     if t.startswith("[aegis] — conciencia:") or t.startswith(("SIGUE (", "AVISA (", "SALVAGUARDA.", "CONCIENCIA (")):
         return "c-conscience"
@@ -185,7 +185,7 @@ def _claude_detail(inp: Any) -> str:
 
 
 def rows_from_obj(obj: dict[str, Any], line_ts: str = "") -> list[dict[str, str]]:
-    """Misma idea que formatOpevent en app.js: una línea corta, sin thinking ni stdout."""
+    """Misma idea que formatOpevent en js/console.js: una línea corta, sin thinking ni stdout."""
     if obj.get("cls") and obj.get("text") is not None and not obj.get("type"):
         cls = str(obj["cls"])
         text = _row_text(cls, obj.get("text") or "")
@@ -219,7 +219,7 @@ def rows_from_obj(obj: dict[str, Any], line_ts: str = "") -> list[dict[str, str]
         return [{"cls": "c-sys", "text": f"agente listo · {obj.get('model') or 'modelo'}", "ts": ts}]
     if typ == "result" and obj.get("is_error"):
         text = str(obj.get("result") or obj.get("error") or "").strip()
-        # Corte nuestro (timeout/relevo/cierre): Claude deja result vacío.
+        # Corte nuestro (timeout/steer/cierre): Claude deja result vacío.
         if not text or re.search(r"interrupted by user|request interrupted", text, re.I):
             return []
         return [{"cls": "c-err", "text": _clip(text), "ts": ts}]

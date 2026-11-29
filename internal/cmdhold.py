@@ -1,4 +1,4 @@
-"""Invocador ya fijado tras foothold: el relevo manda comandos sin rehacer el PoC.
+"""Invocador ya fijado tras foothold: la sesión siguiente manda comandos sin rehacer el PoC.
 
 No guarda payloads. Solo argv local que ya imprimió un uid= en consola
 y el hueco del último argumento (el comando remoto).

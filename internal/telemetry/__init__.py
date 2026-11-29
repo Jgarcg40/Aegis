@@ -1043,12 +1043,8 @@ def infer_severity(out: dict) -> str:
     return "info"
 
 
-# El agente declara la evidencia con rutas del CONTENEDOR (p. ej.
-# /run/aegis/out/evidence/x.html). El sidecar del host verifica esos paths con
-# out_dir del host (data/runs/<id>): con una ruta absoluta, `out_dir / p` se
-# ignora (pathlib) y la evidencia real no se encuentra → todo a "suspected"
-# (carta 0/7 pese a pruebas en disco). Remapear el prefijo del contenedor al
-# out_dir del host lo resuelve.
+# Rutas de evidencia del contenedor (/run/aegis/out/…) → out_dir del host.
+# Una ruta absoluta haría que `out_dir / p` ignore out_dir (pathlib).
 _CONTAINER_OUT_MARKER = "run/aegis/out/"
 
 
@@ -1099,12 +1095,8 @@ def normalize_finding(data: dict, findings_dir: Path, mode: str, out_dir: Path) 
     out.setdefault("id", "F-UNK")
     out.setdefault("title", "")
     out.setdefault("asset", "")
-    # Los modelos (sobre todo grok) escriben fichas con un esquema propio: el texto
-    # va en `finding`/`vector`/`description`, la prueba en `poc`/`command`, y a
-    # veces vuelcan su scratchpad de recon (campo `next_action`, resultados
-    # negativos) como si fuera un hallazgo. Sin normalizar, la tarjeta sale vacía y
-    # etiquetada «vuln». Mapeamos alias a los campos canónicos y degradamos las
-    # notas de scratchpad a kind=info (no son vulnerabilidades demostradas).
+    # Algunos modelos (grok) usan otro esquema: mapeamos alias a los campos
+    # canónicos y las notas de scratchpad pasan a kind=info.
     if not str(out.get("title") or "").strip():
         for alt in ("finding", "vector", "summary", "explain", "description"):
             v = str(out.get(alt) or "").strip()

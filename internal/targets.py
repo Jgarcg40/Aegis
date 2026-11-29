@@ -47,6 +47,18 @@ class Target:
         return False
 
 
+def target_str(t: object) -> str:
+    """Host:puerto de una fila de meta.targets si se conoce; si no, solo el host."""
+    if not isinstance(t, dict):
+        return ""
+    raw = str(t.get("raw") or "").strip()
+    if raw:
+        return raw
+    value = str(t.get("value") or "").strip()
+    port = t.get("port")
+    return f"{value}:{port}" if value and port else value
+
+
 def parse_targets(spec: str) -> list[Target]:
     spec = spec.strip()
     if not spec:

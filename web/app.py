@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import hashlib
 import hmac
 import json
 import mimetypes
@@ -42,6 +43,32 @@ def path_inside(base: Path, target: Path) -> bool:
         return target.is_relative_to(base)
     except (OSError, ValueError, TypeError):
         return False
+
+
+# href/src/import a .js o .css: el ?v= lo pone el servidor (static_version),
+# no se escribe a mano.
+_ASSET_REF_RE = re.compile(
+    r"""((?:href|src)="|\bfrom\s*"|\bimport\s*\(\s*"|\bimport\s+")"""
+    r"""(\.{0,2}/[A-Za-z0-9_./-]+\.(?:js|css))(?:\?v=[^"]*)?(")"""
+)
+_static_ver: dict = {"key": None, "ver": ""}
+
+
+def static_version(root: Path = STATIC_DIR) -> str:
+    """Hash de todo static/: cambia cualquier fichero → cambian todas las URL."""
+    files = sorted(p for p in root.rglob("*") if p.is_file())
+    key = tuple((p.as_posix(), p.stat().st_mtime_ns, p.stat().st_size) for p in files)
+    if key != _static_ver["key"]:
+        h = hashlib.sha1()
+        for p in files:
+            h.update(p.relative_to(root).as_posix().encode("utf-8") + b"\0")
+            h.update(p.read_bytes())
+        _static_ver.update(key=key, ver=h.hexdigest()[:12])
+    return _static_ver["ver"]
+
+
+def with_asset_versions(text: str, ver: str) -> str:
+    return _ASSET_REF_RE.sub(lambda m: f"{m.group(1)}{m.group(2)}?v={ver}{m.group(3)}", text)
 
 
 def content_disposition_attachment(name: str) -> str:
@@ -772,10 +799,21 @@ def make_handler(ctx: Ctx):
                     return self._err("no encontrado", 404)
             ctype = mimetypes.guess_type(str(target))[0] or "application/octet-stream"
             data = target.read_bytes()
+            if target.suffix in (".html", ".js"):
+                data = with_asset_versions(data.decode("utf-8"), static_version(root)).encode("utf-8")
+            # no-cache + ETag: el navegador pregunta siempre y casi siempre recibe un 304.
+            etag = '"' + hashlib.sha1(data).hexdigest()[:16] + '"'
+            if etag in (self.headers.get("If-None-Match") or ""):
+                self.send_response(304)
+                self.send_header("ETag", etag)
+                self.send_header("Cache-Control", "no-cache")
+                self.end_headers()
+                return
             self.send_response(200)
             self.send_header("Content-Type", ctype)
             self.send_header("Content-Length", str(len(data)))
             self.send_header("Cache-Control", "no-cache")
+            self.send_header("ETag", etag)
             self.end_headers()
             if getattr(self, "_head_only", False):
                 return

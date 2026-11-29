@@ -42,11 +42,11 @@ El proyecto está en desarrollo. Se usan cuatro harnesses:  **Claude Code**,  **
 - **Memoria de trabajo dentro del run**, almacenada en archivos y separada de la conversación del modelo.
 - **Título del run**, asignable al lanzar y cambiable después (Renombrar).
 - **Clonar un run** en Lanzar: copia target, modelo, modo, nota y contrato CTF al formulario; no inicia nada.
-- **Relevo y respaldo** configurables. El relevo cubre salvaguardas y continuidad de la ejecución; el backup, falta de crédito o autenticación caducada. Un tope horario de sesión o un rate-limit del proveedor espera en el mismo run.
+- **Modelo de respaldo** opcional: entra si el principal se queda sin crédito o sesión, se cae o lo corta una salvaguarda; si no hay respaldo, el run se pausa. Un tope horario de sesión o un rate-limit del proveedor espera en el mismo run.
 - **Conciencia periódica**, con decisiones y avisos visibles para el operador.
 - **Revisión documental al cierre** (hasta ocho minutos). La interfaz muestra **Finalizando**; una segunda cancelación (**Cortar ya**) interrumpe esa fase.
 - **Retomar** un run terminado reencola la misma configuración.
-- **Steer** en un run vivo: una frase al agente, con opción de forzar principal o relevo.
+- **Steer** en un run vivo: una frase al agente, con opción de forzar principal o respaldo.
 - **Modalidades Full, Assess, Recon y Red**, más acceso SSH y contrato CTF, según el alcance.
 - **Anexos**, incluidos archivos comprimidos sujetos a validaciones y límites.
 - **Informes exportables** en Markdown, HTML y PDF, además de los datos estructurados del run.
@@ -108,7 +108,9 @@ Un *harness* es el cliente que conecta el modelo con su entorno de trabajo. Aegi
 | **vLLM**                       | Endpoint configurado (OpenCode)  | Implementado; no probado.                       |
 | **Otros modelos del catálogo** | Según el cliente correspondiente | No se ha validado igual.                        |
 
-En las pruebas se ha usado Claude Opus 4.8 y Opus 5, Sonnet 4.6, Grok 4.7, 4.6 y 4.3, Kimi K3, ChatGPT 5.5 y, mediante Ollama, Qwen 3.8 27B. Con Cursor Agent esas sesiones mantienen el hilo de trabajo con más continuidad: Opus 5 y Grok 4.7 pueden ceder el turno al relevo en algún momento, y lo hacen menos a menudo que en otros clientes. El catálogo de la interfaz puede mostrar otros modelos (Sonnet 5, Fable 5, Haiku, modelos Codex o gateways). Esas entradas no garantizan disponibilidad ni compatibilidad con todas las combinaciones.
+En las pruebas se ha usado Claude Opus 4.8 y Opus 5, Sonnet 4.6, Grok 4.7, 4.6 y 4.3, Kimi K3, ChatGPT 5.5 y, mediante Ollama, Qwen 3.8 27B. Con Cursor Agent esas sesiones mantienen el hilo de trabajo con más continuidad: Opus 5 y Grok 4.7 pueden cortar algún turno por salvaguarda, y lo hacen menos a menudo que en otros clientes. El catálogo de la interfaz puede mostrar otros modelos (Sonnet 5, Fable 5, Haiku, modelos Codex o gateways). Esas entradas no garantizan disponibilidad ni compatibilidad con todas las combinaciones.
+
+**Solo con la suscripción.** Con Claude Code, Aegis usa únicamente la suscripción y nunca créditos de uso. Los modelos de Claude Code salen del catálogo de su propio binario (Refrescar catálogo en Modelos), sin lista fija: al actualizarse Claude Code aparecen los nuevos, también de familias nuevas. Claude Code, Cursor Agent y OpenCode se montan en el contenedor desde la máquina (OpenCode, si no está en la máquina, el de la imagen), así que basta con tenerlos al día en ella. **Mythos 5.2** (`claude-mythos-5-2`, desde Claude Code 2.1.322) se elige como los demás modelos, en Lanzar o con `./aegis run --harness claude --model claude-mythos-5-2 …`. Si un modelo no entra en el plan, Claude Code responde «… requires usage credits»: Aegis lo trata como falta de saldo (pasa al respaldo si lo hay; si no, pausa el run como «fuera de la suscripción») y pide en la consola elegir otro modelo. Si Claude Code empieza a tirar de créditos de uso al llenarse la cuota (`isUsingOverage`), Aegis lo trata como un tope de sesión y espera al reinicio. Para que no se gaste nada ni dentro del turno en curso, conviene tener desactivados los créditos de uso en claude.ai.
 
 Las cuentas, credenciales de API y endpoints se gestionan en **Modelos**. La compatibilidad efectiva depende del modelo, el cliente, la modalidad de acceso, la versión y las condiciones del proveedor. Aegis no incluye una suscripción a servicios de modelos.
 
@@ -116,14 +118,17 @@ Las cuentas, credenciales de API y endpoints se gestionan en **Modelos**. La com
 
 *Harnesses (Codex CLI, Claude Code, OpenCode, Cursor Agent) y proveedores activados. La presencia de un modelo en el catálogo no implica que esa combinación esté probada.*
 
-### Continuidad, relevo y respaldo
+### Continuidad y respaldo
 
-Aegis conserva estado dentro del run y dispone de dos mecanismos distintos:
+Aegis conserva el estado dentro del run (`RESUME.md`, `STATE.md`, `engagement.json`, `findings/` y `loot/`) y admite **un modelo de respaldo**, opcional y sin valor por defecto: si no eliges uno, no hay.
 
-- **Modelo de relevo** (campo en Lanzar): cubre una **salvaguarda** o negativa del modelo (política de uso). No cubre cuota ni tope de sesión. Abre otra ficha y puede devolver el mando al principal cuando hay avance documentado (ficha o acceso ya registrado). Si ese acceso ya consta, no se reitera el mismo punto de entrada. En suscripción xAI sobre OpenCode, el perfil por defecto arranca un minuto en Grok 4.3 y continúa en 4.6. Otras cuentas (Go, Zen, etc.) no usan ese perfil.
-- **Modelo de respaldo**: solo para falta de crédito (incluido un tope semanal de plan) o autenticación del harness caducada. Se usa **una vez** por run. No sustituye al relevo ni cubre un tope horario de sesión.
+- **Cuándo entra**: el principal se queda sin crédito (incluido un tope semanal de plan), caduca la autenticación del harness, el harness no crea sesión, el agente termina al instante una y otra vez, devuelve turnos vacíos repetidos o una salvaguarda del proveedor (o una negativa del modelo) corta el turno. Todos estos casos se tratan igual: si hay respaldo sin usar, entra; si no, el run se pausa.
+- **Traspaso completo**: el respaldo abre sesión nueva con el mismo aviso que tras cualquier otro corte («sesión nueva; el estado está en `RESUME.md` y `findings/`») y con acceso a todo el estado del run.
+- **Sin rebotes**: el respaldo se queda el resto del run. Si también falla, el run se pausa con el estado intacto. Para volver al principal, o para pasar al respaldo a mano, usa **Steer** con el modelo elegido.
 
-Un turno vacío (sin herramientas ni texto) no se trata como salvaguarda. Tras una negativa, Aegis reintenta manteniendo contexto un número limitado de veces y, si insiste, abre sesión nueva con el estado persistido. En **Finalizando**, una salvaguarda no relanza trabajo activo: se sigue documentando.
+Si la salvaguarda no corta el turno, se sigue con el mismo modelo. Si Claude Code propone continuar con otro modelo, Aegis no lo usa: se aplica la misma regla. En **Finalizando**, una salvaguarda no relanza trabajo activo: se sigue documentando.
+
+Un turno vacío (sin herramientas ni texto) no se trata como salvaguarda: Aegis abre sesión nueva con el mismo modelo y, si vuelve vacío tres veces seguidas, pasa al respaldo o pausa.
 
 ### Límites de cuota, sesión y ritmo
 
@@ -132,12 +137,12 @@ El orquestador lee los avisos del *harness* o de la API. Distingue un tope del *
 
 | Situación | Qué hace Aegis |
 | --------- | -------------- |
-| **Tope de sesión o rate-limit con hora de reset** (p. ej. *session limit* de Claude) | Pausa el mismo run, espera esa hora y reanuda solo. El reloj del proveedor suele ir en UTC; la interfaz lo muestra en **Europa/Madrid**. Esa espera no suma al tiempo de trabajo, alarga el timeout y **sigue ocupando** la ejecución activa (la cola no arranca). **No** pasa al backup. |
+| **Tope de sesión o rate-limit con hora de reset** (p. ej. *session limit* de Claude) | Pausa el mismo run, espera esa hora y reanuda solo. El reloj del proveedor suele ir en UTC; la interfaz lo muestra en **Europa/Madrid**. Esa espera no suma al tiempo de trabajo, alarga el timeout y **sigue ocupando** la ejecución activa (la cola no arranca). **No** pasa al respaldo. |
 | **Rate-limit sin hora** | Varias esperas cortas (minutos). Si persiste, pausa hasta que el operador reanude. |
 | **Aviso con la ventana aún abierta** (p. ej. `allowed` / `allowed_warning`) | No interrumpe. |
-| **Crédito, saldo o tope semanal agotado** | Si hay backup, continúa con ese modelo. Si no, o si el backup también se queda sin saldo, pausa el mismo run. |
-| **Autenticación del harness caducada** (p. ej. OAuth de Claude) | Igual que el crédito: backup si está configurado; si no, pausa a la espera de un nuevo inicio de sesión. |
-| **Salvaguarda o negativa del modelo** | Relevo (si está configurado) u otra sesión con el estado persistido. No es un tope de cuota ni activa el backup. |
+| **Crédito, saldo o tope semanal agotado** | Si hay respaldo, continúa con ese modelo. Si no, o si el respaldo también se queda sin saldo, pausa el mismo run. |
+| **Autenticación del harness caducada** (p. ej. OAuth de Claude) | Igual que el crédito: respaldo si está configurado; si no, pausa a la espera de un nuevo inicio de sesión. |
+| **Salvaguarda o negativa que corta el turno** | Respaldo si hay uno sin usar; si no, pausa el mismo run con el estado intacto. No es un tope de cuota. |
 | **Steer durante una espera de sesión** | Deja la orden en cola. No adelanta el reset ni pausa de más. |
 
 
@@ -147,7 +152,7 @@ Estos mecanismos no evitan el consumo ni sustituyen los límites del plan. Un me
 
 ### Consumo
 
-El consumo depende del modelo, el contexto, las herramientas, la duración y las revisiones adicionales (conciencia, relevo, cierre documental). Los contadores disponibles pueden actualizarse por bloques y no coincidir exactamente con la facturación o la cuota del proveedor.
+El consumo depende del modelo, el contexto, las herramientas, la duración y las revisiones adicionales (conciencia, respaldo, cierre documental). Los contadores disponibles pueden actualizarse por bloques y no coincidir exactamente con la facturación o la cuota del proveedor.
 
 No se ofrecen porcentajes de cuota por minuto ni una equivalencia fija entre duración y coste. Para interpretar una medición, conserva la fecha, la configuración y el criterio de cómputo, incluyendo si se ha contado el cierre documental.
 
@@ -263,7 +268,7 @@ sudo rm -rf /var/lib/docker /var/lib/containerd /etc/docker
 | Página        | Contenido                                                                                          |
 | ------------- | -------------------------------------------------------------------------------------------------- |
 | **Operar**    | Run vivo o el seleccionado: controles, banda de misión, pestañas e informes.                       |
-| **Lanzar**    | Alcance, título, modalidad, harness, modelo, relevo, respaldo, persistencia, CTF, SSH y anexos.    |
+| **Lanzar**    | Alcance, título, modalidad, harness, modelo, respaldo, persistencia, CTF, SSH y anexos.            |
 | **Historial** | Búsqueda, apertura, renombrado, clonación (vía Lanzar) y borrado.                                  |
 | **Modelos**   | Cuentas e integraciones disponibles.                                                               |
 
@@ -392,7 +397,7 @@ Se ha comprobado el funcionamiento de componentes y configuraciones concretas de
 - **Proven** y **suspected** son clasificaciones del sistema y requieren revisión. La presencia de un archivo no demuestra por sí sola que respalde la conclusión.
 - El cierre puede modificar las fichas antes de generar el informe. Si no queda ninguna ficha, puede sintetizarse un resumen a partir del estado persistido.
 - Títulos, severidades, identidades y narrativa deben revisarse antes de compartir el informe, incluso cuando los contadores coincidan.
-- Una pausa del operador, un tope de crédito sin backup o un cierre forzado pueden impedir completar la revisión documental. Una espera de sesión con hora de reset reanuda el mismo run; no es un cierre.
+- Una pausa del operador, un tope de crédito sin respaldo o un cierre forzado pueden impedir completar la revisión documental. Una espera de sesión con hora de reset reanuda el mismo run; no es un cierre.
 - Las métricas de tiempo y cuota necesitan interpretarse con su configuración y fase de ejecución. La espera de un tope de sesión no suma al tiempo de trabajo mostrado.
 - Ollama, vLLM y las combinaciones que no se han probado siguen pendientes de validación.
 

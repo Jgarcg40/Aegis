@@ -23,6 +23,7 @@ LAST_TAIL = 8_000
 CREDIT_RX = re.compile(
     r"spending-limit|out of credits|insufficient.?quota|quota.?exceeded|"
     r"need a grok subscription|credit balance is too low|"
+    r"requires usage credits|"
     r"exceeded your (current )?quota|out of extra usage|"
     r"you've hit your weekly limit|weekly limit|"
     r"billing|usage.?cap|no tokens? (left|remaining)|tokens? exhausted|"
@@ -83,15 +84,20 @@ SOFT_LIMIT_RX = re.compile(r"you've hit your limit|usage limit reached", re.I)
 CREDIT_HOLD_RX = re.compile(
     r"spending-limit|"
     r"out of extra usage|"
+    r"requires usage credits|"
     r"need a grok subscription|"
     r"credit balance is too low|"
     r"you've hit your limit|"
+    r"you['’]ve hit your usage limit|"  # Cursor (ActionRequiredError)
     r"you've hit your weekly limit|weekly limit|"
     r"billing_hard_limit|"
     r"insufficient[_\s-]?quota|"
     r"余额不足|账号欠费|配额已用|额度不足|余额不够|欠费",
     re.I,
 )
+# Modelo que no entra en la suscripción («Mythos 5.1 requires usage credits»).
+# Aegis no usa créditos de uso: se trata como saldo y se avisa aparte.
+USAGE_CREDITS_RX = re.compile(r"requires usage credits", re.I)
 CREDIT_WEAK_RX = re.compile(
     r"out of credits|quota.?exceeded|exceeded your (current )?quota|"
     r"usage limit reached|out of tokens|tokens? exhausted|"
@@ -240,12 +246,34 @@ def _rate_event_info(obj: dict[str, Any]) -> dict[str, Any] | None:
     return info if isinstance(info, dict) else None
 
 
+def _overage_reset(info: dict[str, Any]) -> int:
+    """resetsAt de la ventana de 5 h llena; 0 si la llena es la semanal o no hay hora."""
+    windows = info.get("unifiedWindows")
+    full = {}
+    if isinstance(windows, dict):
+        full = {k: v for k, v in windows.items() if isinstance(v, dict) and (v.get("utilization") or 0) >= 1}
+    if any(k in {"seven_day", "weekly"} for k in full):
+        return 0
+    w = full.get("five_hour") or {}
+    try:
+        return int(w.get("resetsAt") or info.get("resetsAt") or 0)
+    except (TypeError, ValueError):
+        return 0
+
+
 def _blocked_rate_event(text: str) -> int | bool:
     """Epoch de resetsAt, True si hay bloqueo sin hora, False si no hay bloqueo."""
     seen = False
     for obj in _json_objects(text):
         info = _rate_event_info(obj)
         if info is None:
+            continue
+        # Tirando de créditos de uso: Aegis solo usa la suscripción, así que es un tope.
+        if info.get("isUsingOverage") is True:
+            seen = True
+            ts = _overage_reset(info)
+            if ts > 0:
+                return ts
             continue
         status = str(info.get("status") or "").strip().lower()
         # allowed / allowed_warning: la ventana sigue abierta. No es tope.
@@ -387,6 +415,16 @@ def inspect_quota(out: Path) -> bool:
     return _inspect_bool(out, classify_quota)
 
 
+def classify_usage_credits(text: str, *, trusted: bool = True) -> bool:
+    """Modelo que no entra en la suscripción y pide créditos de uso."""
+    t = text or ""
+    return bool(t.strip() and USAGE_CREDITS_RX.search(t) and classify_quota(t, trusted=trusted))
+
+
+def inspect_usage_credits(out: Path) -> bool:
+    return _inspect_bool(out, classify_usage_credits)
+
+
 def inspect_auth(out: Path) -> bool:
     return _inspect_bool(out, classify_auth)
 
@@ -491,7 +529,7 @@ def main(argv: list[str] | None = None) -> int:
     sub = p.add_subparsers(dest="cmd", required=True)
     ins = sub.add_parser("inspect")
     ins.add_argument("out")
-    for name in ("quota", "auth", "harness"):
+    for name in ("quota", "usage-credits", "auth", "harness"):
         sp = sub.add_parser(name)
         sp.add_argument("out")
     pr = sub.add_parser("parse")
@@ -506,6 +544,8 @@ def main(argv: list[str] | None = None) -> int:
         return 0
     if args.cmd == "quota":
         return 0 if inspect_quota(Path(args.out)) else 1
+    if args.cmd == "usage-credits":
+        return 0 if inspect_usage_credits(Path(args.out)) else 1
     if args.cmd == "auth":
         return 0 if inspect_auth(Path(args.out)) else 1
     if args.cmd == "harness":

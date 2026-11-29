@@ -26,7 +26,7 @@ from internal.inbox import (
 from internal.jobs import write_steer
 from internal.report import _is_noise_argv, load_findings
 from internal.conscience import public_status
-from internal.flagspec import build_contract, finding_is_draft, load_contract
+from internal.flagspec import build_contract, clean_flags, finding_is_draft, load_contract
 from internal.run import (
     _RUN_DIR_RE,
     adopt_live,
@@ -43,10 +43,14 @@ from internal.run import (
     write_meta_dict,
 )
 from internal.sandbox import container_state, pause as docker_pause, running, unpause as docker_unpause
+from internal.targets import target_str
 from internal.telemetry import usage_from_console
 
 ROOT = Path(__file__).resolve().parents[1]
 AEGIS_BIN = ROOT / "aegis"
+# Lanzamiento fallido: cuánto se ve en /api/queue y cuánto log se enseña.
+FAILED_KEEP_S = 15 * 60
+FAILED_LOG_CHARS = 2_000
 
 SCRIPT_SUFFIXES = {
     ".py", ".sh", ".bash", ".zsh", ".rb", ".ps1", ".go", ".c", ".cpp", ".h",
@@ -153,8 +157,6 @@ class QueueItem:
     harness: str = "opencode"
     backup_harness: str = ""
     backup_model: str = ""
-    rescue_model: str = ""
-    rescue_harness: str = ""
     persist: bool = True
     resume: str = ""
     title: str = ""
@@ -197,6 +199,8 @@ class RunManager:
         self.queue: list[QueueItem] = self._load_queue()
         self._proc: subprocess.Popen | None = None
         self._current: QueueItem | None = None
+        # Lanzamientos que murieron con error: la UI los enseña en vez de esperar.
+        self._failed: list[dict] = []
         self._stop = threading.Event()
         self._sup = threading.Thread(target=self._supervise, name="aegis-web-sup", daemon=True)
         # stats de históricos: el polling reescanea todos los runs
@@ -235,8 +239,6 @@ class RunManager:
                 rec.setdefault("harness", "opencode")
                 rec.setdefault("backup_harness", "")
                 rec.setdefault("backup_model", "")
-                rec.setdefault("rescue_model", "")
-                rec.setdefault("rescue_harness", "")
                 rec.setdefault("resume", "")
                 rec.setdefault("title", "")
                 rec.setdefault("ctf", False)
@@ -361,8 +363,6 @@ class RunManager:
             harness=str(params.get("harness") or "opencode"),
             backup_harness=str(params.get("backup_harness") or ""),
             backup_model=str(params.get("backup_model") or ""),
-            rescue_model=str(params.get("rescue_model") or ""),
-            rescue_harness=str(params.get("rescue_harness") or ""),
             persist=bool(params.get("persist", True)),
             resume=str(params.get("resume") or ""),
             title=title,
@@ -432,7 +432,35 @@ class RunManager:
             cur = self._current
             if cur is not None and not any(it.qid == cur.qid for it in self.queue):
                 rows.append(_public_queue_item(cur))
+            cutoff = time.time() - FAILED_KEEP_S
+            self._failed = [r for r in self._failed if r["failed_at"] >= cutoff]
+            seen = {r.get("qid") for r in rows}
+            rows += [dict(r) for r in self._failed if r.get("qid") not in seen]
             return rows
+
+    def _sandbox_started(self, run_id: str) -> bool:
+        """`.serve` se escribe justo tras el docker run. Sin él, el run no llegó a
+        arrancar; con él, salir con 1 es un cierre normal (timeout, abort)."""
+        rid = str(run_id or "").strip()
+        return bool(rid) and (self.cfg.runs_dir() / rid / ".serve").is_file()
+
+    def _note_failed(self, item: QueueItem, code: int | None) -> None:
+        """El `aegis run` del lanzamiento salió con error: guarda el motivo
+        (cola del log) para que la UI no se quede en «Arrancando el sandbox…»."""
+        log = self.web_dir / f"launch-{item.qid}.log"
+        try:
+            text = log.read_text(encoding="utf-8", errors="replace").strip()
+        except OSError:
+            text = ""
+        if len(text) > FAILED_LOG_CHARS:
+            text = "…" + text[-FAILED_LOG_CHARS:]
+        row = _public_queue_item(item)
+        row["state"] = "failed"
+        row["error"] = text or f"aegis run terminó con código {code}"
+        row["exit_code"] = code
+        row["failed_at"] = time.time()
+        with self.lock:
+            self._failed = [r for r in self._failed if r.get("qid") != item.qid][-9:] + [row]
 
     def current_view(self) -> dict | None:
         with self.lock:
@@ -529,10 +557,6 @@ class RunManager:
             argv += ["--backup-model", item.backup_model]
             if item.backup_harness:
                 argv += ["--backup-harness", item.backup_harness]
-        if item.rescue_model:
-            argv += ["--rescue-model", item.rescue_model]
-            if item.rescue_harness:
-                argv += ["--rescue-harness", item.rescue_harness]
         if item.resume:
             argv += ["--resume", item.resume]
         if item.title:
@@ -609,9 +633,11 @@ class RunManager:
             self._sweep_dead_queue()
             finished_rid = ""
             died = False
+            exit_code: int | None = None
             with self.lock:
                 if self._proc is not None and self._proc.poll() is not None:
                     died = True
+                    exit_code = self._proc.returncode
                     finished = self._current
                     self._proc = None
                     self._current = None
@@ -626,6 +652,8 @@ class RunManager:
                     time.sleep(1.5)
                     continue
                 if finished is not None:
+                    if exit_code and not self._sandbox_started(finished.run_id):
+                        self._note_failed(finished, exit_code)
                     finished_rid = self._forget_queue_item(finished)
             if finished_rid:
                 self._drop_queued_for_targets(self._targets_of_run(finished_rid))
@@ -677,10 +705,9 @@ class RunManager:
             return False
         target = ""
         for row in meta.get("targets") or []:
-            if isinstance(row, dict):
-                target = str(row.get("value") or row.get("raw") or "")
-                if target:
-                    break
+            target = target_str(row)
+            if target:
+                break
         self._current = QueueItem(
             qid=f"watch-{rid}",
             target=target,
@@ -708,8 +735,8 @@ class RunManager:
         except SystemExit:
             return targets
         for t in meta.get("targets") or []:
-            if isinstance(t, dict) and t.get("value"):
-                targets.add(str(t["value"]).strip())
+            if target_str(t):
+                targets.add(target_str(t))
         return targets
 
     def _drop_queued_for_targets(self, targets: set[str]) -> None:
@@ -719,7 +746,8 @@ class RunManager:
         with self.lock:
             keep = []
             for it in self.queue:
-                if it.state == "queued" and it.target.strip() in targets:
+                parts = {x.strip() for x in it.target.split(",") if x.strip()}
+                if it.state == "queued" and parts and parts <= targets:
                     dropped.append(it)
                 else:
                     keep.append(it)
@@ -917,13 +945,13 @@ class RunManager:
         if not str(text or "").strip():
             raise ValueError("steer vacío")
         role = str(model_role or "").strip().lower()
-        if role and role not in {"primary", "rescue"}:
+        if role and role not in {"primary", "backup"}:
             raise ValueError("modelo de steer inválido")
-        if role == "rescue" and not str(read_meta(root).get("rescue_model") or "").strip():
-            raise ValueError("este run no tiene modelo de salvaguarda")
+        if role == "backup" and not str(read_meta(root).get("backup_model") or "").strip():
+            raise ValueError("este run no tiene modelo de respaldo")
         dest = write_steer(root, text)
-        # El entrypoint lee .steer-model en el próximo tick: fuerza principal o
-        # relevo y sigue con la lógica normal de salvaguardas desde ahí.
+        # El entrypoint lee .steer-model en el próximo tick: fuerza el principal o
+        # el respaldo para los turnos siguientes.
         if role:
             (root / ".steer-model").write_text(role + "\n", encoding="utf-8")
         return dest
@@ -935,10 +963,7 @@ class RunManager:
         if live_id(self.cfg) == run_id:
             raise ValueError("ese run sigue vivo; usa pausa/steer, no resume")
         meta = read_meta(root)
-        targets = []
-        for t in meta.get("targets") or []:
-            if isinstance(t, dict):
-                targets.append(t.get("raw") or t.get("value") or "")
+        targets = [target_str(t) for t in meta.get("targets") or []]
         target = ",".join(x for x in targets if x)
         extra = extra or {}
         if not target:
@@ -985,8 +1010,6 @@ class RunManager:
                 "harness": extra.get("harness") or meta.get("harness") or "opencode",
                 "backup_harness": extra.get("backup_harness") or meta.get("backup_harness") or "",
                 "backup_model": extra.get("backup_model") or meta.get("backup_model") or "",
-                "rescue_model": extra.get("rescue_model") or meta.get("rescue_model") or "",
-                "rescue_harness": extra.get("rescue_harness") or meta.get("rescue_harness") or "",
                 "persist": bool(extra.get("persist", True)),
                 "resume": run_id,
                 "title": extra.get("title") if extra.get("title") is not None else (meta.get("title") or ""),
@@ -1250,9 +1273,8 @@ class RunManager:
         pool: dict[str, int] = {}
         eng = self._read_json(root / "engagement.json")
         if isinstance(eng, dict):
-            for row in eng.get("flags") or []:
-                if not isinstance(row, dict) or not str(row.get("value") or "").strip():
-                    continue
+            # Sin las que el console.log desmiente (ids de herramienta, hashes NTLM)
+            for row in clean_flags(root, eng):
                 k = str(row.get("kind") or "user").lower()
                 if "root" in k or k in {"admin", "system", "proof"}:
                     bucket = "root"

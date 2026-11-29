@@ -11,6 +11,8 @@ from pathlib import Path
 
 # IDs que este Claude Code (2.1.x) acepta de verdad. Los alias sonnet/opus
 # apuntan a la generación 5; 4.8 es Opus, no hay Sonnet 4.8.
+# Aegis solo usa la suscripción. Un modelo que no entra en el plan (Mythos 5.1)
+# hace que Claude Code responda «requires usage credits»: pasa al respaldo o pausa.
 FALLBACK_MODELS = [
     {"id": "claude-opus-4-8", "label": "Opus 4.8"},
     {"id": "claude-opus-4-7", "label": "Opus 4.7"},
@@ -18,6 +20,7 @@ FALLBACK_MODELS = [
     {"id": "claude-sonnet-5", "label": "Sonnet 5"},
     {"id": "claude-sonnet-4-6", "label": "Sonnet 4.6"},
     {"id": "claude-fable-5", "label": "Fable 5"},
+    {"id": "claude-mythos-5-2", "label": "Mythos 5.2"},
     {"id": "claude-haiku-4-5", "label": "Haiku 4.5"},
 ]
 
@@ -487,8 +490,14 @@ def auth_status() -> dict:
     }
 
 
-_MODEL_ID_RX = re.compile(rb"claude-(?:opus|sonnet|haiku|fable)-\d+(?:-\d+)?")
-_CANON_ID_RX = re.compile(r"^claude-(opus|sonnet|haiku|fable)-\d+(-\d+)?$")
+# El catálogo de Claude Code (id y familia de cada modelo) va dentro del binario: así salen solos los
+# modelos y las familias nuevas. Si no está, se buscan ids sueltos de las familias conocidas.
+_CATALOG_RX = re.compile(rb'id:"(claude-[a-z]+-\d+(?:-\d+)?)",family:"[a-z]+"')
+_MODEL_ID_RX = re.compile(rb"claude-(?:opus|sonnet|haiku|fable|mythos)-\d+(?:-\d+)?")
+_CANON_ID_RX = re.compile(r"^claude-([a-z]+)-(\d+)(?:-(\d+))?$")
+# De estas, las generaciones antiguas (4.x) solo van en la lista fija
+_OLD_FAMILIES = {"opus", "sonnet", "haiku"}
+_FAMILY_ORDER = ("mythos", "fable", "opus", "sonnet", "haiku")
 _cli_models_memo: tuple[str, float, list[str]] | None = None
 
 
@@ -505,17 +514,18 @@ def _label_from_claude_id(mid: str) -> str:
 
 
 def _keep_discovered_id(mid: str) -> bool:
-    if not _CANON_ID_RX.match(mid):
+    m = _CANON_ID_RX.match(mid)
+    if not m:
         return False
-    parts = mid.split("-")
-    family = parts[1]
-    try:
-        major = int(parts[2])
-    except (IndexError, ValueError):
-        return False
-    if family == "fable":
-        return True
-    return major >= 5
+    return m[1] not in _OLD_FAMILIES or int(m[2]) >= 5
+
+
+def _model_order(mid: str) -> tuple:
+    """Familias conocidas en su orden y las nuevas delante; dentro, de la más reciente a la más antigua."""
+    m = _CANON_ID_RX.match(mid)
+    family = m[1] if m else mid
+    rank = _FAMILY_ORDER.index(family) if family in _FAMILY_ORDER else -1
+    return (rank, family, -int(m[2]) if m else 0, -int(m[3] or 0) if m else 0)
 
 
 def _ids_from_claude_bin(path: Path) -> list[str]:
@@ -531,7 +541,8 @@ def _ids_from_claude_bin(path: Path) -> list[str]:
         data = path.read_bytes()
     except OSError:
         return []
-    found = sorted({m.decode("ascii") for m in _MODEL_ID_RX.findall(data) if _keep_discovered_id(m.decode("ascii"))})
+    ids = _CATALOG_RX.findall(data) or _MODEL_ID_RX.findall(data)
+    found = sorted({m.decode("ascii") for m in ids if _keep_discovered_id(m.decode("ascii"))}, key=_model_order)
     _cli_models_memo = (key, mtime, found)
     return list(found)
 

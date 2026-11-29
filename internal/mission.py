@@ -7,9 +7,10 @@ from pathlib import Path
 from typing import Any
 
 from internal.engage import flag_kinds, next_move
-from internal.flagspec import load_contract, progress
+from internal.flagspec import clean_flags, collect_wraps, flag_rejections, load_contract, progress
 from internal.identities import overlay_graph, public_identities
 from internal.report import load_findings
+from internal.targets import target_str
 
 
 def _read_json(path: Path) -> dict[str, Any]:
@@ -103,7 +104,7 @@ def _disk_flag_map(root: Path) -> dict[str, str]:
             except OSError:
                 continue
             line = next((ln.strip() for ln in text.splitlines() if ln.strip()), "")
-            if line:
+            if line and not flag_rejections(root, [line.split()[0]]):
                 out[kind] = line[:160]
     return out
 
@@ -115,11 +116,12 @@ def _flag_bucket(kind: str) -> str:
     return "user"
 
 
-def _best_flag(eng: dict[str, Any], kind: str, prefer: str = "") -> dict[str, Any] | None:
+def _best_flag(flags: list[dict[str, Any]], kind: str, prefer: str = "") -> dict[str, Any] | None:
+    """flags: las de clean_flags (dicts, sin las que la consola desmiente)."""
     want = "root" if kind == "root" else "user"
     prefer = (prefer or "").strip()
     cands: list[dict[str, Any]] = []
-    for f in eng.get("flags") or []:
+    for f in flags:
         if not isinstance(f, dict):
             continue
         if _flag_bucket(str(f.get("kind") or "")) != want:
@@ -261,18 +263,38 @@ def _finding_for_flag(findings: list[dict[str, Any]], value: str, kind: str) -> 
     return ""
 
 
+def _wrap_flag(
+    flags: list[dict[str, Any]], wraps: dict[str, list[str]], prefix: str, used: set[str]
+) -> dict[str, Any] | None:
+    """La flag tipo HTB{...} de un slot wrap: la de engagement o, si no, la de loot/findings."""
+    want = prefix.upper()
+    for f in flags:
+        val = str(f.get("value") or "").strip()
+        if val.upper().startswith(want) and val.endswith("}") and val.lower() not in used:
+            used.add(val.lower())
+            return f
+    for val in wraps.get(want) or []:
+        if val.lower() not in used:
+            used.add(val.lower())
+            return {"value": val, "ts": "", "path": ""}
+    return None
+
+
 def ctf_progress(root: Path) -> dict[str, Any] | None:
     """Progreso del contrato CTF. None si el run no es CTF."""
     contract = load_contract(root)
     if not contract.get("enabled"):
         return None
     eng = _eng(root)
+    flags = clean_flags(root, eng)
     findings = load_findings(root)
     slots_out: list[dict[str, Any]] = []
     hits = progress(root, contract)
     slots = contract.get("slots") or []
-    kinds = flag_kinds(eng)
+    kinds = flag_kinds({"flags": flags})
     disk = _disk_flag_map(root)
+    wraps: dict[str, list[str]] | None = None
+    used_wrap: set[str] = set()
     for i, slot in enumerate(slots):
         if not isinstance(slot, dict):
             continue
@@ -280,13 +302,21 @@ def ctf_progress(root: Path) -> dict[str, Any] | None:
         style = str(slot.get("style") or "name")
         found = bool(i < len(hits) and hits[i])
         kind = "root" if any(x in match.lower() for x in ("root", "proof", "admin")) else "user"
-        rec = _best_flag(eng, kind, disk.get(kind, ""))
+        if style == "wrap":
+            if wraps is None:
+                wraps = collect_wraps(root)
+            rec = _wrap_flag(flags, wraps, match.split("{", 1)[0] + "{", used_wrap)
+        else:
+            rec = _best_flag(flags, kind, disk.get(kind, ""))
+        if style == "wrap" and not found:
+            rec = None
         value = str((rec or {}).get("value") or "")
         ts = str((rec or {}).get("ts") or "")
         path = str((rec or {}).get("path") or "")
-        fid = _finding_for_flag(findings, value, kind)
-        if not found and kind in kinds:
+        if not found and style != "wrap" and kind in kinds:
             found = True
+        # Sin flag no se enlaza ficha: la que hable de ese slot puede ser la de una flag falsa
+        fid = _finding_for_flag(findings, value, kind) if found else ""
         slots_out.append(
             {
                 "match": match,
@@ -372,9 +402,7 @@ def notebook_view(root: Path, *, ctf: bool | None = None) -> dict[str, Any]:
     flags: list[dict[str, Any]] = []
     if ctf:
         prefer_vals = set(_disk_flag_map(root).values())
-        for f in eng.get("flags") or []:
-            if not isinstance(f, dict):
-                continue
+        for f in clean_flags(root, eng):
             val = str(f.get("value") or "").strip()
             if prefer_vals and val not in prefer_vals:
                 continue
@@ -645,8 +673,9 @@ def timeline(root: Path, *, ctf: bool | None = None) -> list[dict[str, Any]]:
             high = a
             break
     disk = _disk_flag_map(root)
-    user_fl = _best_flag(eng, "user", disk.get("user", ""))
-    root_fl = _best_flag(eng, "root", disk.get("root", ""))
+    clean = clean_flags(root, eng)
+    user_fl = _best_flag(clean, "user", disk.get("user", ""))
+    root_fl = _best_flag(clean, "root", disk.get("root", ""))
     proven_hi = next(
         (
             f
@@ -705,7 +734,7 @@ def timeline(root: Path, *, ctf: bool | None = None) -> list[dict[str, Any]]:
             str((user_fl or {}).get("ts") or ""),
             ok=bool(user_fl),
             detail=str((user_fl or {}).get("value") or ""),
-            finding=_finding_for_flag(findings, str((user_fl or {}).get("value") or ""), "user"),
+            finding=_finding_for_flag(findings, str(user_fl.get("value") or ""), "user") if user_fl else "",
         )
         user_hosts = _hosts_of_flag(findings, str((user_fl or {}).get("value") or ""), "user")
         if user_fl and not user_hosts:
@@ -733,7 +762,7 @@ def timeline(root: Path, *, ctf: bool | None = None) -> list[dict[str, Any]]:
             str((root_fl or {}).get("ts") or ""),
             ok=bool(root_fl),
             detail=str((root_fl or {}).get("value") or ""),
-            finding=_finding_for_flag(findings, str((root_fl or {}).get("value") or ""), "root"),
+            finding=_finding_for_flag(findings, str(root_fl.get("value") or ""), "root") if root_fl else "",
         )
     else:
         add(
@@ -784,12 +813,7 @@ def mission_view(root: Path, *, ctf: bool | None = None) -> dict[str, Any]:
 def launch_preset(root: Path, meta: dict[str, Any] | None = None) -> dict[str, Any]:
     meta = meta if isinstance(meta, dict) else _read_json(root / "meta.json")
     brief = _read_json(root / "brief.json")
-    targets = []
-    for t in meta.get("targets") or []:
-        if isinstance(t, dict):
-            v = str(t.get("value") or t.get("raw") or "").strip()
-            if v:
-                targets.append(v)
+    targets = [v for v in (target_str(t) for t in meta.get("targets") or []) if v]
     contract = load_contract(root)
     flags = [str(s.get("match") or "") for s in (contract.get("slots") or []) if isinstance(s, dict)]
     if not flags:
@@ -818,8 +842,6 @@ def launch_preset(root: Path, meta: dict[str, Any] | None = None) -> dict[str, A
         "flag_count": len(flags) if flags else 0,
         "backup_harness": str(meta.get("backup_harness") or ""),
         "backup_model": str(meta.get("backup_model") or ""),
-        "rescue_model": str(meta.get("rescue_model") or ""),
-        "rescue_harness": str(meta.get("rescue_harness") or ""),
         "persist": True,
         "ssh": bool(ssh_host),
         "ssh_host": ssh_host,

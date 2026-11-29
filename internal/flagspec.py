@@ -31,6 +31,285 @@ _HEX_IN = re.compile(r"\b([a-fA-F0-9]{32})\b")
 _NAME_IN = re.compile(r"\b(user|root|proof|local)\.txt\b", re.I)
 _FLAG_NEAR = 120
 
+# Hashes que salen en cualquier volcado y nunca son una flag.
+NOT_FLAGS = frozenset(
+    {
+        "aad3b435b51404eeaad3b435b51404ee",  # LM vacío
+        "31d6cfe0d16ae931b73c59d7e0c089c0",  # NT de contraseña vacía
+        "d41d8cd98f00b204e9800998ecf8427e",  # md5 de nada
+    }
+)
+# Pegado delante de un id de llamada, de sesión o de petición.
+_ID_BEFORE = re.compile(
+    r"(?:chatcmpl-tool-|chatcmpl-|call[-_]|toolu_|msg_|raw\s*=\s*"
+    r"|\\?[\"'](?:id|uuid|etag|[a-z]+_id|(?-i:[a-z][a-zA-Z]*Id))\\?[\"']\s*:\s*\\?[\"']"
+    r"|\b(?:etag|x-request-id|request-id|x-amz-request-id|x-trace-id)\s*:\s*\\?[\"']?)$",
+    re.I,
+)
+# El NT de un par LM:NT o de una línea pwdump, el NTProofStr de NetNTLMv2, el argumento de
+# -hashes/-H o una clave Kerberos. Dos flags pegadas con ":" no entran aquí.
+_HASH_BEFORE = re.compile(
+    r"(?:aad3b435b51404eeaad3b435b51404ee:"
+    r"|:\d+:[0-9a-f]{32}:"
+    r"|::[^:\s]*:[0-9a-f]{16}:"
+    r"|(?:^|[\s'\"=(])--?(?:hashes|(?-i:H))\s*\\?['\"]?(?:[0-9a-f]{32})?:?"
+    r"|\b(?:ntlm|nthash|nt_hash|lmhash|lm_hash|nt\s+hash|ntlm\s+hash|hash\s+ntlm)\b[\s:=\\'\"]*"
+    r"|\b(?:aes128|aes256|des)[\w-]*:)$",
+    re.I,
+)
+# Detrás: el NT de pwdump va seguido de ":::"; el LM, de ":<NT>:::".
+_HASH_AFTER = re.compile(r":(?:[0-9a-f]{32})?:::", re.I)
+_WEB_TOOLS = frozenset({"webFetchToolCall", "webSearchToolCall", "webfetch", "websearch", "web_fetch", "web_search"})
+# Una herramienta que lee lo que Aegis o el propio agente ya guardó: repite, no prueba.
+_ECHO_PATHS = ("/run/aegis/out", "agent-tools/", "loot/", "findings/", "engagement.json", "STATE.md", "events.jsonl")
+
+
+def hex_context(text: str, start: int, end: int) -> str:
+    """Por qué esta aparición de 32 hex no es una flag: "id", "hash" o "" si puede serlo."""
+    before = text[max(0, start - 48) : start]
+    if _ID_BEFORE.search(before):
+        return "id"
+    if _HASH_BEFORE.search(before) or _HASH_AFTER.match(text, end, end + 40):
+        return "hash"
+    return ""
+
+
+def _tool_or_echo(args: Any, output_key: str) -> tuple[str, str]:
+    blob = json.dumps(args, ensure_ascii=False) if isinstance(args, (dict, list)) else str(args or "")
+    return ("echo" if any(p in blob for p in _ECHO_PATHS) else "tool"), output_key
+
+
+def _line_source(line: str) -> tuple[str, str]:
+    """(origen, clave de la salida). Origen: web, tool (una herramienta), echo (lee lo ya
+    guardado) u other. Solo cuenta como salida lo que va detrás de esa clave; "" es la línea entera."""
+    i = line.find("{")
+    if i < 0:
+        return "other", ""
+    try:
+        obj = json.loads(line[i:])
+    except ValueError:
+        return "other", ""
+    if not isinstance(obj, dict):
+        return "other", ""
+    # Cursor
+    tc = obj.get("tool_call")
+    if obj.get("type") == "tool_call" and isinstance(tc, dict):
+        name = next((k for k in tc if k.endswith("ToolCall")), "")
+        if name in _WEB_TOOLS:
+            return "web", ""
+        call = tc.get(name) if isinstance(tc.get(name), dict) else {}
+        return _tool_or_echo(call.get("args"), '"result":')
+    # OpenCode
+    part = obj.get("part")
+    if isinstance(part, dict) and part.get("tool"):
+        if str(part.get("tool")).lower() in _WEB_TOOLS:
+            return "web", ""
+        state = part.get("state") if isinstance(part.get("state"), dict) else {}
+        return _tool_or_echo(state.get("input"), '"output":')
+    # Codex
+    item = obj.get("item")
+    if isinstance(item, dict) and item.get("type"):
+        kind = str(item.get("type"))
+        if kind in _WEB_TOOLS:
+            return "web", ""
+        if kind in {"command_execution", "local_shell_call"}:
+            return _tool_or_echo(item.get("command"), '"aggregated_output":')
+        return "other", ""
+    # Claude: el resultado de WebFetch trae url y code; el de WebSearch, query y results
+    res = obj.get("tool_use_result")
+    if obj.get("type") == "user" and res is not None:
+        if isinstance(res, dict) and (
+            ("url" in res and ("code" in res or "bytes" in res)) or ("query" in res and "results" in res)
+        ):
+            return "web", ""
+        return "tool", ""
+    return "other", ""
+
+
+def _unescape(s: str) -> str:
+    return s.replace("\\n", "\n").replace("\\r", "\r").replace("\\t", "\t")
+
+
+def _is_word_byte(b: int) -> bool:
+    return b == 95 or 48 <= b <= 57 or 65 <= b <= 90 or 97 <= b <= 122
+
+
+def _console_verdict(data: bytes, low: bytes, value: str) -> str:
+    """Motivo por el que el console.log desmiente que `value` sea una flag, o "".
+
+    Basta una aparición como id o como hash. Lo que solo sale en una búsqueda web
+    (un writeup) tampoco vale, salvo que también salga en la salida real de un comando.
+    """
+    if value in NOT_FLAGS:
+        return "hash conocido"
+    needle = value.encode("ascii")
+    sources: dict[int, tuple[str, int]] = {}
+    web = tool = False
+    pos = low.find(needle)
+    while pos >= 0:
+        end = pos + len(needle)
+        # \n, \r y \t escapados dentro del JSON también separan
+        left = pos == 0 or not _is_word_byte(low[pos - 1]) or (pos > 1 and low[pos - 1] in b"nrt" and low[pos - 2] == 92)
+        if left and not (end < len(low) and _is_word_byte(low[end])):
+            pre = _unescape(data[max(0, pos - 48) : pos].decode("latin-1"))
+            win = pre + value + _unescape(data[end : end + 40].decode("latin-1"))
+            why = hex_context(win, len(pre), len(pre) + len(value))
+            if why:
+                return why
+            ls = data.rfind(b"\n", 0, pos) + 1
+            hit = sources.get(ls)
+            if hit is None:
+                le = data.find(b"\n", end)
+                le = le if le >= 0 else len(data)
+                src, key = _line_source(data[ls:le].decode("utf-8", errors="replace"))
+                # Dónde empieza la salida: lo de antes es el comando, que no prueba nada
+                out_at = data.find(key.encode(), ls, le) if key else ls
+                hit = sources[ls] = (src, out_at)
+            src, out_at = hit
+            if src == "web":
+                web = True
+            elif src == "tool" and 0 <= out_at < pos:
+                tool = True
+        pos = low.find(needle, end)
+    return "web" if web and not tool else ""
+
+
+def console_rejections(data: bytes, values: Any) -> dict[str, str]:
+    """{valor: motivo} de los hashes de 32 hex que este console.log desmiente."""
+    vals = {str(v or "").strip().lower() for v in values}
+    vals = {v for v in vals if _HEX32.match(v)}
+    if not vals:
+        return {}
+    low = data.lower()
+    out: dict[str, str] = {}
+    for v in vals:
+        why = _console_verdict(data, low, v)
+        if why:
+            out[v] = why
+    return out
+
+
+_VERDICTS: dict[str, tuple[tuple[int, int, int], dict[str, str]]] = {}
+
+
+def flag_rejections(out: Path, values: Any) -> dict[str, str]:
+    """Como console_rejections, leyendo out/console.log. Se recuerda mientras el fichero no cambie."""
+    vals = {str(v or "").strip().lower() for v in values}
+    vals = {v for v in vals if _HEX32.match(v)}
+    bad = {v: "hash conocido" for v in vals if v in NOT_FLAGS}
+    rest = vals - set(bad)
+    if not rest:
+        return bad
+    path = out / "console.log"
+    try:
+        st = path.stat()
+    except OSError:
+        return bad
+    sig = (st.st_ino, st.st_size, st.st_mtime_ns)
+    key = str(path)
+    hit = _VERDICTS.get(key)
+    known = dict(hit[1]) if hit and hit[0] == sig else {}
+    missing = [v for v in rest if v not in known]
+    if missing:
+        try:
+            data = path.read_bytes()
+        except OSError:
+            return bad
+        found = console_rejections(data, missing)
+        for v in missing:
+            known[v] = found.get(v, "")
+        _VERDICTS.pop(key, None)
+        _VERDICTS[key] = (sig, known)
+        while len(_VERDICTS) > 256:
+            _VERDICTS.pop(next(iter(_VERDICTS)))
+    bad.update({v: known[v] for v in rest if known.get(v)})
+    return bad
+
+
+def normalize_flag(f: Any) -> dict[str, Any] | None:
+    """Una fila de engagement.flags como dict. Acepta las que el agente guarda como cadena."""
+    if isinstance(f, dict):
+        return f if str(f.get("value") or "").strip() else None
+    if not isinstance(f, str) or not f.strip():
+        return None
+    s = f.strip()
+    kind, value = "", s
+    if not _token_ok(s) and ":" in s:
+        kind, value = (x.strip() for x in s.split(":", 1))
+    value = value.strip("`\"'")
+    if not _token_ok(value):
+        return None
+    if not kind:
+        kind = "flag" if _WRAP.fullmatch(value) else ""
+    return {"kind": kind.lower(), "value": value.lower() if _HEX32.match(value) else value, "path": "", "ts": ""}
+
+
+def _read_eng(out: Path) -> dict[str, Any]:
+    try:
+        data = json.loads((out / "engagement.json").read_text(encoding="utf-8", errors="replace"))
+    except (OSError, json.JSONDecodeError):
+        return {}
+    return data if isinstance(data, dict) else {}
+
+
+def clean_flags(out: Path, eng: dict[str, Any] | None = None) -> list[dict[str, Any]]:
+    """Flags de engagement.json como dicts, sin las que el console.log del run desmiente."""
+    data = eng if isinstance(eng, dict) else _read_eng(out)
+    rows = [r for r in (normalize_flag(f) for f in (data.get("flags") or [])) if r]
+    bad = flag_rejections(out, [r.get("value") for r in rows])
+    return [r for r in rows if str(r.get("value") or "").strip().lower() not in bad]
+
+
+def _token_of(raw: str) -> str:
+    token = (raw or "").strip().strip("`\"'")
+    return token.split()[0] if token else ""
+
+
+def _first_token(p: Path) -> str:
+    try:
+        if not (0 < p.stat().st_size <= 250_000):
+            return ""
+        text = p.read_text(encoding="utf-8", errors="replace")
+    except OSError:
+        return ""
+    return _token_of(next((ln for ln in text.splitlines() if ln.strip()), ""))
+
+
+def _disk_hex(out: Path, names: set[str]) -> set[str]:
+    """Hashes de 32 hex que el contrato puede contar: engagement, ficheros de slot y fichas."""
+    vals = {
+        str(r.get("value") or "").lower()
+        for r in (normalize_flag(f) for f in (_read_eng(out).get("flags") or []))
+        if r
+    }
+    for folder in (out / "loot", out / "findings"):
+        if not folder.is_dir():
+            continue
+        for p in folder.rglob("*"):
+            if p.suffix.lower() == ".json":
+                if p.parent == out / "findings" and p.name.startswith("F-"):
+                    try:
+                        vals.update(m.lower() for m in _HEX_IN.findall(p.read_text(encoding="utf-8", errors="replace")))
+                    except OSError:
+                        pass
+            elif _norm_slot_name(p.name) in names and p.is_file():
+                vals.add(_first_token(p).lower())
+    return {v for v in vals if _HEX32.match(v)}
+
+
+def _rejected_checker(out: Path, names: set[str] | None = None) -> Callable[[str], bool]:
+    """Para un recorrido del contrato: dice si un token es un hash que la consola desmiente."""
+    known = _disk_hex(out, set(names or ()) | set(_LOOT_KIND))
+    bad = set(flag_rejections(out, known))
+
+    def check(token: str) -> bool:
+        v = _token_of(token).lower()
+        if not _HEX32.match(v):
+            return False
+        return v in bad if v in known else bool(flag_rejections(out, [v]))
+
+    return check
+
 
 def _token_ok(val: str) -> bool:
     v = (val or "").strip().strip("`\"'")
@@ -51,10 +330,10 @@ def _kind_from_flag_name(data: dict[str, Any]) -> str:
     return ""
 
 
-def _add_kind(kinds: set[str], val: str, kind: str) -> None:
+def _add_kind(kinds: set[str], val: str, kind: str, bad: Callable[[str], bool] | None = None) -> None:
     v = (val or "").strip().strip("`\"'")
     token = v.split()[0] if v else ""
-    if not _token_ok(token):
+    if not _token_ok(token) or (bad and bad(token)):
         return
     if kind in ("root", "proof"):
         kinds.add("root")
@@ -62,7 +341,7 @@ def _add_kind(kinds: set[str], val: str, kind: str) -> None:
         kinds.add("user")
 
 
-def _finding_flag_kinds(out: Path) -> set[str]:
+def _finding_flag_kinds(out: Path, bad: Callable[[str], bool] | None = None) -> set[str]:
     """user/root en F-xxx.json (flag / flag_value / flag_name), no solo loot/*.txt."""
     kinds: set[str] = set()
     fdir = out / "findings"
@@ -84,12 +363,14 @@ def _finding_flag_kinds(out: Path) -> set[str]:
             if not isinstance(blob, dict):
                 continue
             for field, kind in _FINDING_KIND_FIELDS.items():
-                _add_kind(kinds, str(blob.get(field) or ""), kind)
+                _add_kind(kinds, str(blob.get(field) or ""), kind, bad)
             guess = _kind_from_flag_name(data if blob is data else {**data, **blob})
             if guess:
                 for field in ("flag", "flag_value"):
-                    _add_kind(kinds, str(blob.get(field) or ""), guess)
+                    _add_kind(kinds, str(blob.get(field) or ""), guess, bad)
         for hm in _HEX_IN.finditer(raw):
+            if bad and bad(hm.group(1)):
+                continue
             window = raw[max(0, hm.start() - _FLAG_NEAR) : hm.end() + _FLAG_NEAR]
             lab = _NAME_IN.search(window)
             if not lab:
@@ -107,21 +388,11 @@ def _engagement_flag_kinds(out: Path) -> set[str]:
 
     Cierra el slot "name" del contrato cuando el agente capturó la flag pero no
     dejó un fichero user.txt/root.txt en loot (p.ej. la leyó por una shell y el
-    relevo/refusal interrumpió antes de guardarla). El parser de flags que puebla
-    engagement es estricto (literal *.txt o etiqueta "user/root flag" pegada al
-    hash), así que esto no relaja la prueba, solo la vía por la que llega.
+    un corte interrumpió antes de guardarla). No cuentan las que el console.log
+    desmiente (ids de herramienta, hashes NTLM, flags de un writeup).
     """
-    p = out / "engagement.json"
-    if not p.is_file():
-        return set()
-    try:
-        data = json.loads(p.read_text(encoding="utf-8", errors="replace"))
-    except (OSError, json.JSONDecodeError):
-        return set()
     kinds: set[str] = set()
-    for f in data.get("flags") or []:
-        if not isinstance(f, dict):
-            continue
+    for f in clean_flags(out):
         val = str(f.get("value") or "").strip()
         if not (_HEX32.match(val) or _WRAP.fullmatch(val)):
             continue
@@ -222,11 +493,13 @@ def _norm_slot_name(raw: str) -> str:
     return name
 
 
-def _push_name_token(pool: dict[str, list[str]], name: str, raw: str) -> None:
+def _push_name_token(
+    pool: dict[str, list[str]], name: str, raw: str, bad: Callable[[str], bool] | None = None
+) -> None:
     key = _norm_slot_name(name)
     token = (raw or "").strip().strip("`\"'")
     token = token.split()[0] if token else ""
-    if not key or not _token_ok(token):
+    if not key or not _token_ok(token) or (bad and bad(token)):
         return
     stored = token.lower() if _HEX32.match(token) else token
     seen = {v.lower() for v in pool.setdefault(key, [])}
@@ -234,7 +507,9 @@ def _push_name_token(pool: dict[str, list[str]], name: str, raw: str) -> None:
         pool[key].append(stored)
 
 
-def collect_name_tokens(out: Path, slot_names: set[str] | None = None) -> dict[str, list[str]]:
+def collect_name_tokens(
+    out: Path, slot_names: set[str] | None = None, bad: Callable[[str], bool] | None = None
+) -> dict[str, list[str]]:
     """Tokens por nombre de slot: fichero en loot/ o flag_name/flag_value en F-xxx."""
     wanted = {_norm_slot_name(n) for n in (slot_names or set()) if n}
     pool: dict[str, list[str]] = {}
@@ -253,7 +528,7 @@ def collect_name_tokens(out: Path, slot_names: set[str] | None = None) -> dict[s
                 except OSError:
                     continue
                 line = next((ln.strip() for ln in raw.splitlines() if ln.strip()), "")
-                _push_name_token(pool, p.name, line)
+                _push_name_token(pool, p.name, line, bad)
     fdir = out / "findings"
     value_fields = (
         "flag",
@@ -282,39 +557,40 @@ def collect_name_tokens(out: Path, slot_names: set[str] | None = None) -> dict[s
             for field in value_fields:
                 val = str(blob.get(field) or "")
                 if label:
-                    _push_name_token(pool, label, val)
+                    _push_name_token(pool, label, val, bad)
                 if field == "user_flag":
-                    _push_name_token(pool, "user.txt", val)
+                    _push_name_token(pool, "user.txt", val, bad)
                 elif field == "root_flag":
-                    _push_name_token(pool, "root.txt", val)
+                    _push_name_token(pool, "root.txt", val, bad)
                 elif field == "local_flag":
-                    _push_name_token(pool, "local.txt", val)
+                    _push_name_token(pool, "local.txt", val, bad)
                 elif field == "proof_flag":
-                    _push_name_token(pool, "proof.txt", val)
+                    _push_name_token(pool, "proof.txt", val, bad)
             guess = _kind_from_flag_name(data if blob is data else {**data, **blob})
             if guess == "root":
                 for field in ("flag", "flag_value"):
-                    _push_name_token(pool, "root.txt", str(blob.get(field) or ""))
+                    _push_name_token(pool, "root.txt", str(blob.get(field) or ""), bad)
             elif guess == "user":
                 for field in ("flag", "flag_value"):
-                    _push_name_token(pool, "user.txt", str(blob.get(field) or ""))
+                    _push_name_token(pool, "user.txt", str(blob.get(field) or ""), bad)
             if wanted:
                 blob_txt = (label + " " + title).lower()
                 for slot in wanted:
                     stem = slot[:-4] if slot.endswith(".txt") else slot
                     if slot in blob_txt or (stem and re.search(rf"\b{re.escape(stem)}\b", blob_txt)):
                         for field in value_fields:
-                            _push_name_token(pool, slot, str(blob.get(field) or ""))
+                            _push_name_token(pool, slot, str(blob.get(field) or ""), bad)
         if wanted:
             for slot in wanted:
                 for m in re.finditer(re.escape(slot), raw, re.I):
                     window = raw[max(0, m.start() - _FLAG_NEAR) : m.end() + _FLAG_NEAR]
                     for hm in _HEX_IN.finditer(window):
-                        _push_name_token(pool, slot, hm.group(1))
+                        _push_name_token(pool, slot, hm.group(1), bad)
                     for wm in _WRAP.finditer(window):
-                        _push_name_token(pool, slot, wm.group(0))
-    # loot/<slot> no vacío cuenta aunque el contenido no sea md5/wrap.
-    for fname in collect_names(out):
+                        _push_name_token(pool, slot, wm.group(0), bad)
+    # loot/<slot> no vacío cuenta aunque el contenido no sea md5/wrap, salvo que sea un
+    # hash que la consola desmiente (lo pudo escribir Aegis al tomarlo por flag).
+    for fname in sorted(_slot_files_ok(out, bad, wanted)):
         key = _norm_slot_name(fname)
         if wanted and key not in wanted:
             continue
@@ -323,6 +599,26 @@ def collect_name_tokens(out: Path, slot_names: set[str] | None = None) -> dict[s
         if not (pool.get(key) or []):
             pool.setdefault(key, []).append("file:" + key)
     return pool
+
+
+def _slot_files_ok(out: Path, bad: Callable[[str], bool] | None, wanted: set[str]) -> set[str]:
+    if not bad:
+        return collect_names(out)
+    check = wanted or set(_LOOT_KIND)
+    names: set[str] = set()
+    for folder in (out / "loot", out / "findings"):
+        if not folder.is_dir():
+            continue
+        for p in folder.rglob("*"):
+            try:
+                if not p.is_file() or p.stat().st_size <= 0:
+                    continue
+            except OSError:
+                continue
+            if p.suffix.lower() != ".json" and _norm_slot_name(p.name) in check and bad(_first_token(p)):
+                continue
+            names.add(p.name.lower())
+    return names
 
 
 def collect_wraps(out: Path) -> dict[str, list[str]]:
@@ -360,8 +656,9 @@ def progress(out: Path, contract: dict[str, Any] | None = None) -> list[bool]:
         for s in slots
         if isinstance(s, dict) and str(s.get("style") or "name") != "wrap"
     }
-    name_tokens = collect_name_tokens(out, name_slots)
-    extra_kinds = _engagement_flag_kinds(out) | _finding_flag_kinds(out)
+    bad = _rejected_checker(out, name_slots)
+    name_tokens = collect_name_tokens(out, name_slots, bad)
+    extra_kinds = _engagement_flag_kinds(out) | _finding_flag_kinds(out, bad)
     used_wrap: dict[str, int] = {}
     used_name: dict[str, int] = {}
     used_eng: set[str] = set()
@@ -613,9 +910,10 @@ def _resolve_hit(
             used_paths.add(str(path))
             return path, token
         return None
+    bad = _rejected_checker(out, {_norm_slot_name(match)})
     for path in _name_files(out, match):
         key = str(path)
-        if key in used_paths:
+        if key in used_paths or bad(_flag_value(path)):
             continue
         used_paths.add(key)
         return path, _flag_value(path)

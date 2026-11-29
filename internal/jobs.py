@@ -160,10 +160,6 @@ def seed_resume(src: Path, dest: Path) -> dict[str, Any]:
     s = src / "ctf.json"
     if s.is_file():
         shutil.copy2(s, dest / "ctf.json")
-    # El CVE ya gastado debe sobrevivir al resume: si no, el relevo rearma el mismo PoC.
-    blocked = src / ".poc-blocked"
-    if blocked.is_file():
-        shutil.copy2(blocked, dest / ".poc-blocked")
     (dest / "STEER.md").write_text(
         f"RESUME de {src.name}. No re-enumeres. Lee STATE.md, engagement.json y loot/.\n",
         encoding="utf-8",

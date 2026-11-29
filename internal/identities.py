@@ -1226,11 +1226,14 @@ def _only_off_target_container_root(
     sibling: list[str] | None = None,
 ) -> bool:
     """El único uid=0 es RCE en un contenedor que no es el target del run."""
+    try:
+        from flagspec import clean_flags
+    except ImportError:
+        from internal.flagspec import clean_flags
+
     saw_sidecar = False
     saw_os = False
-    for fl in eng.get("flags") or []:
-        if not isinstance(fl, dict):
-            continue
+    for fl in clean_flags(root, eng):
         if str(fl.get("kind") or "").strip().lower() == "root":
             saw_os = True
         if "root.txt" in str(fl.get("path") or "").lower():

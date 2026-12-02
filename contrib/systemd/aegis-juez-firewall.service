@@ -1,0 +1,12 @@
+[Unit]
+Description=Red y cortafuegos del juez de Aegis (solo internet, sin LAN ni host)
+After=docker.service
+Requires=docker.service
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/sbin/aegis-juez-firewall.sh
+RemainAfterExit=yes
+
+[Install]
+WantedBy=multi-user.target

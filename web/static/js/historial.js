@@ -1,10 +1,14 @@
-import { $, ICON, api, authHeaders, closeStreams, el, esc, runTitle, state, targetStr, toast } from "./lib.js";
+import { $, ICON, api, authHeaders, closeStreams, el, esc, pedir, runTitle, state, targetStr, toast } from "./lib.js";
 import { loadRuns, navActive, paintTopbar, refreshHeader, render, runsFresh } from "./shell.js";
 import { canContinue, canDeleteRun, canResume, ctfChip, deleteRuns, fmtRunWhen, isCtf, noteMark, operatorNote, reasonLabel, resumeEndedRun, sshChip, sshLabel } from "./runinfo.js";
 import { loadingBox } from "./rundetail.js";
 import { miniMarkdown, openModal, renameRun } from "./modals.js";
 
 export let _rowMenuClose = null;
+// Al cambiar de vista o abrir un diálogo, el menú de fila (que vive en <body>) se cierra
+export function cerrarMenuFila() { if (_rowMenuClose) _rowMenuClose(); }
+window.addEventListener("hashchange", cerrarMenuFila);
+window.addEventListener("popstate", cerrarMenuFila);
 
 export function rowMenu(items, opts) {
   opts = opts || {};
@@ -171,7 +175,11 @@ export async function renderHistorial(view, gen) {
       tb.appendChild(el("tr", { class: "clickable" + (picking && selected.has(r.run_id) ? " picked" : ""), title: "Abrir run", onclick: () => openRun(r.run_id) },
         checkCell,
         el("td", { class: "cell-name" }, el("div", { class: "run-label" }, runTitle(r))),
-        el("td", { class: "cell-when" }, fmtRunWhen(r)),
+        (() => {
+          // Día y hora en dos líneas: la tabla cabe a 1440 px sin que el ··· se salga
+          const [dia, hora] = String(fmtRunWhen(r)).split(/,\s*/);
+          return el("td", { class: "cell-when", title: fmtRunWhen(r) }, dia, hora ? el("br") : "", hora || "");
+        })(),
         el("td", {}, el("span", { class: "tag st-" + est }, r.reason ? reasonLabel(r.reason) : (r.status || "?"))),
         el("td", {}, r.mode || ""),
         el("td", { class: "cell-tipo" },
@@ -180,8 +188,11 @@ export async function renderHistorial(view, gen) {
             sshChip(r, { compact: true }),
           ),
         ),
-        el("td", {}, (r.model || "").split("/").pop() + (r.backup_model ? " → " + (r.backup_model || "").split("/").pop() : "")),
-        el("td", {}, targets),
+        (() => {
+          const modelo = (r.model || "").split("/").pop() + (r.backup_model ? " → " + (r.backup_model || "").split("/").pop() : "");
+          return el("td", { class: "cell-modelo", title: modelo }, modelo);
+        })(),
+        el("td", { class: "cell-target", title: targets }, targets),
         el("td", {}, fsum),
         el("td", { class: "row-actions", onclick: (e) => e.stopPropagation() },
           prompt || "",
@@ -196,6 +207,9 @@ export async function renderHistorial(view, gen) {
       ));
     }
     tbl.appendChild(tb);
+    // En el móvil cada fila es una ficha: cada celda lleva el nombre de su columna
+    const nombres = [...tbl.querySelectorAll("thead th")].map((th) => th.textContent.trim());
+    tb.querySelectorAll("tr").forEach((tr) => [...tr.children].forEach((td, i) => { if (nombres[i]) td.dataset.label = nombres[i]; }));
     container.appendChild(tbl);
   };
   search.addEventListener("input", draw);
@@ -278,7 +292,7 @@ export async function downloadReportMd(runId) {
 export async function downloadPdf(runId) {
   toast("Generando PDF…");
   try {
-    const r = await fetch(`/api/runs/${runId}/report.pdf`, { headers: authHeaders() });
+    const r = await pedir(`/api/runs/${runId}/report.pdf`, { headers: authHeaders() });
     if (!r.ok) { const j = await r.json().catch(() => ({})); toast(j.error || "No se pudo generar el PDF", "err"); return; }
     const blob = await r.blob();
     const url = URL.createObjectURL(blob);

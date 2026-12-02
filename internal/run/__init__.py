@@ -51,7 +51,7 @@ from internal.brief import (
 )
 from internal.flagspec import is_complete, load_contract, write_contract
 from internal.inbox import InboxError, materialize
-from internal.conscience import _logc, write_backend
+from internal.conscience import _logc, activa_en_run, poner_activa, write_backend
 from internal.jobs import detach_resume_links, seed_resume, write_steer
 from internal.config import Config, ModelSpec, parse_duration
 from internal.cursorcli import install_dir as cursor_install_dir
@@ -69,6 +69,7 @@ from internal.report import ensure_reports
 from internal.report.harvest import close_and_report
 from internal.sandbox import (
     Sandbox,
+    container_name,
     container_state,
     destroy,
     exec_it,
@@ -80,6 +81,7 @@ from internal.sandbox import (
     start,
 )
 from internal.cmdhold import write_aegis_cmd
+from internal.escritura import escribir, escribir_atomico
 from internal.sshjump import (
     SshJumpError,
     ensure_host_in_scope,
@@ -127,7 +129,7 @@ WATCH_PID = ".aegis-run.pid"
 
 
 def write_watch_pid(root: Path, pid: int | None = None) -> None:
-    (root / WATCH_PID).write_text(str(pid if pid is not None else os.getpid()) + "\n", encoding="utf-8")
+    escribir((root / WATCH_PID), str(pid if pid is not None else os.getpid()) + "\n")
 
 
 def read_watch_pid(root: Path) -> int | None:
@@ -172,11 +174,7 @@ def normalize_title(raw: str) -> str:
 def write_meta_dict(root: Path, meta: dict) -> None:
     """Escribe meta.json atómicamente (tmp+replace). El BFF lo lee sin parar; una
     escritura directa puede pillarse a medias y romper el parseo JSON."""
-    path = root / "meta.json"
-    tmp = path.with_name("meta.json.tmp")
-    tmp.write_text(json.dumps(meta, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
-    tmp.chmod(0o600)
-    tmp.replace(path)
+    escribir_atomico(root / "meta.json", json.dumps(meta, indent=2, ensure_ascii=False) + "\n", modo=0o600)
 
 
 def set_run_title(root: Path, title: str) -> str:
@@ -224,6 +222,11 @@ def remove_run_dir(root: Path, *, runs_dir: Path, image: str = "aegis-runner:lat
         raise PermissionError(
             "no se pudo copiar loot/scans/vmbackups de un run que aún enlaza este; no borro el origen"
         )
+    # Lo del run que solo ve el host (data/host/<id>, backend del juez): es del usuario, sin root
+    from internal.conscience import host_dir, limpiar_juez
+
+    shutil.rmtree(host_dir(root), ignore_errors=True)
+    limpiar_juez(root)
     try:
         shutil.rmtree(root)
         return
@@ -293,14 +296,15 @@ def adopt_live(cfg: Config) -> str | None:
         except (OSError, json.JSONDecodeError):
             cand = meta_path.parent.name
             if _RUN_DIR_RE.match(cand):
-                st = container_state(f"aegis-run-{cand}")
+                st = container_state(container_name(cand))
                 if st.get("running") or st.get("paused"):
                     found.append(("", cand))
             continue
         if not isinstance(meta, dict) or str(meta.get("status") or "") == "ended":
             continue
-        cand = str(meta.get("run_id") or meta_path.parent.name)
-        name = str(meta.get("container") or f"aegis-run-{cand}")
+        # meta.json lo puede escribir el contenedor: el id y el nombre salen de la carpeta, no de meta
+        cand = meta_path.parent.name
+        name = container_name(cand)
         st = container_state(name)
         if not (st.get("running") or st.get("paused")):
             continue
@@ -445,7 +449,7 @@ def write_end_reason(root: Path, reason: str) -> None:
     path = root / ".end-reason"
     if path.is_file():
         return
-    path.write_text(text + "\n", encoding="utf-8")
+    escribir(path, text + "\n")
 
 
 def release_live_slot(cfg: Config, root: Path, *, reason: str, run_id: str) -> None:
@@ -498,7 +502,7 @@ def reap_live(cfg: Config) -> str | None:
     if meta.get("status") == "ended":
         set_live(cfg, None)
         return rid
-    name = str(meta.get("container") or f"aegis-run-{rid}")
+    name = container_name(rid)
     st = container_state(name)
     alive = bool(st.get("running") or st.get("paused"))
     dead = not alive
@@ -720,6 +724,7 @@ def execute(
     smoke: bool = False,
     harness: str = "opencode",
     persist: bool = True,
+    conciencia: bool | None = None,
     backup_harness: str = "",
     backup_model: str = "",
     resume: str = "",
@@ -1101,7 +1106,13 @@ def execute(
             codex_home=staged_cx.home if staged_cx else None,
             cursor_bin=cursor_wrapper_bin() if need_cursor else None,
             xdg_data_home=staged.xdg_data_home if staged else None,
+            backup_harness=backup_harness if backup_model else "",
+            backup_model=backup_model,
         )
+        # Sin elegir: activa en un run nuevo; al retomar, la que tenía el run original
+        if conciencia is None:
+            conciencia = activa_en_run(cfg.runs_dir() / resume_id) if resume_id else True
+        poner_activa(paths["root"], conciencia, por="lanzamiento", avisar=False)
         (paths["root"] / ".serve").write_text(
             json.dumps({"port": sandbox.port, "user": "aegis", "password": sandbox.password}) + "\n",
             encoding="utf-8",
@@ -1215,7 +1226,7 @@ def _read_stamp(path: Path) -> float | None:
 
 def _write_stamp(path: Path, ts: float) -> bool:
     try:
-        path.write_text(f"{ts:.3f}\n", encoding="utf-8")
+        escribir(path, f"{ts:.3f}\n")
         return True
     except OSError:
         return False
@@ -1292,7 +1303,7 @@ def announce_doc_grace(root: Path, why: str) -> bool:
     if flag.is_file():
         return False
     try:
-        flag.write_text("1\n", encoding="utf-8")
+        escribir(flag, "1\n")
     except OSError:
         return False
     _logc(root, DOC_GRACE_MSG.get(why) or DOC_GRACE_MSG["timeout"])
@@ -1305,7 +1316,7 @@ def announce_ctf_doc(root: Path) -> bool:
     if flag.is_file():
         return False
     try:
-        flag.write_text("1\n", encoding="utf-8")
+        escribir(flag, "1\n")
     except OSError:
         return False
     _logc(root, CTF_DOC_MSG)
@@ -1317,14 +1328,14 @@ def write_close_doc_steer(root: Path, *, cut: bool = False) -> bool:
     marker = root / DOC_GRACE_STEER
     first = not marker.is_file()
     try:
-        (root / "STEER.md").write_text(CLOSE_DOC_STEER.strip() + "\n", encoding="utf-8")
+        escribir((root / "STEER.md"), CLOSE_DOC_STEER.strip() + "\n")
         if first:
-            marker.write_text("1\n", encoding="utf-8")
+            escribir(marker, "1\n")
     except OSError:
         return False
     if cut and first:
         try:
-            (root / ".conscience-cut").write_text("steer\n", encoding="utf-8")
+            escribir((root / ".conscience-cut"), "steer\n")
         except OSError:
             pass
     return first
@@ -1335,7 +1346,7 @@ def mark_doc_grace_at(root: Path, why: str, now: float | None = None) -> tuple[f
     why_p = root / DOC_GRACE_WHY
     if not why_p.is_file():
         try:
-            why_p.write_text((why or "timeout") + "\n", encoding="utf-8")
+            escribir(why_p, (why or "timeout") + "\n")
         except OSError:
             pass
     existing = _read_stamp(root / DOC_GRACE_AT)
@@ -1535,14 +1546,14 @@ def _finalize(
     except Exception as exc:  # noqa: BLE001
         print(f"aegis: export incompleto: {exc}", file=sys.stderr)
         if not (root / "session.opencode.json").exists():
-            (root / "session.opencode.json").write_text("{}\n", encoding="utf-8")
+            escribir((root / "session.opencode.json"), "{}\n")
 
     if sidecar:
         sidecar.stop()
     else:
         stats_path = root / "stats.json"
         if not stats_path.exists():
-            stats_path.write_text(json.dumps(stats.snapshot(), indent=2) + "\n", encoding="utf-8")
+            escribir(stats_path, json.dumps(stats.snapshot(), indent=2) + "\n")
 
     events.emit(sandbox.run_id, "run.end", {"reason": reason})
     print(f"aegis: destruyendo {sandbox.name}", file=sys.stderr)
@@ -1573,6 +1584,12 @@ def _finalize(
     cleanup_stage(staged)
     cleanup_codex(staged_cx)
     cleanup_claude(staged_cl)
+    try:
+        from internal.conscience import limpiar_juez
+
+        limpiar_juez(root)
+    except Exception as exc:  # noqa: BLE001
+        print(f"aegis: no se pudieron borrar los temporales del juez: {exc}", file=sys.stderr)
     if exists(sandbox.name):
         print(f"aegis: aviso: {sandbox.name} aún existe tras rm -f", file=sys.stderr)
     else:
@@ -1604,7 +1621,7 @@ def _watch_supervise(cfg: Config, rid: str, root: Path) -> int:
             if any(x in msg for x in ("ya terminó", "presupuesto", "no tiene targets")):
                 raise
             meta = read_meta(root)
-            name = str(meta.get("container") or f"aegis-run-{rid}")
+            name = container_name(rid)
             if str(meta.get("status") or "") == "ended" or not running(name):
                 raise
             print(f"aegis: watch reintenta en 8s ({exc})", file=sys.stderr)
@@ -1616,7 +1633,7 @@ def _watch_once(cfg: Config, rid: str, root: Path) -> int:
     meta = read_meta(root)
     if str(meta.get("status") or "") == "ended":
         raise SystemExit(f"run {rid} ya terminó")
-    name = str(meta.get("container") or f"aegis-run-{rid}")
+    name = container_name(rid)
     if not running(name):
         raise SystemExit(f"run {rid} no está vivo (contenedor {name} ausente)")
     if watch_pid_alive(root) and read_watch_pid(root) != os.getpid():
@@ -1723,7 +1740,7 @@ def _watch_once(cfg: Config, rid: str, root: Path) -> int:
 def cmd_attach(cfg: Config, run_id: str | None) -> int:
     rid = resolve_run_id(cfg, run_id)
     meta = read_meta(cfg.runs_dir() / rid)
-    name = meta.get("container") or f"aegis-run-{rid}"
+    name = container_name(rid)
     if not running(name):
         raise SystemExit(f"run {rid} no está vivo (contenedor {name} ausente)")
     serve = _serve_info(cfg.runs_dir() / rid)
@@ -1776,7 +1793,7 @@ def cmd_abort(cfg: Config, run_id: str | None) -> int:
     rid = resolve_run_id(cfg, run_id)
     root = cfg.runs_dir() / rid
     meta = read_meta(root)
-    name = str(meta.get("container") or f"aegis-run-{rid}")
+    name = container_name(rid)
     st = container_state(name)
     alive = bool(st.get("running") or st.get("paused"))
     paused = bool(st.get("paused") or (root / PAUSE_REASON).is_file())
@@ -1789,8 +1806,8 @@ def cmd_abort(cfg: Config, run_id: str | None) -> int:
             file=sys.stderr,
         )
         return 0
-    (root / FORCE_END).write_text("1\n", encoding="utf-8")
-    (root / "ABORT").write_text("abort\n", encoding="utf-8")
+    escribir((root / FORCE_END), "1\n")
+    escribir((root / "ABORT"), "abort\n")
     print(f"aegis: abort {rid} ({name})", file=sys.stderr)
     # Hueco libre YA. chown + docker rm -f son ~15s y no pueden tapar la UI.
     release_live_slot(cfg, root, reason="abort", run_id=rid)

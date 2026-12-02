@@ -20,7 +20,7 @@ export async function renderCuentas(view, gen) {
 
   const hs = el("div", { class: "acc-section" });
   hs.appendChild(el("div", { class: "section-title" }, el("h2", {}, "Harnesses")));
-  const hgrid = el("div", { class: "providers" });
+  const hgrid = el("div", { class: "providers providers--4" });
   const cuAvail = !!(cu.available || cu.binary);
   const cxAvail = !!(cx.available || cx.binary);
   const ocAvail = !!(cat.opencode || (cat.harnesses && cat.harnesses.opencode && (cat.harnesses.opencode.available || cat.harnesses.opencode.binary)));
@@ -32,13 +32,13 @@ export async function renderCuentas(view, gen) {
   ));
   hgrid.appendChild(el("div", { class: "prov" },
     el("div", { class: "p-head" }, el("span", { class: "p-name" }, "Claude Code"), el("span", { class: "status-badge " + (clh.logged_in ? "subscription" : (clh.available ? "logged_out" : "off")) }, clh.logged_in ? "suscripción Claude.ai" : (clh.expired ? "caducado" : (clh.available ? "sin login" : "ausente")))),
-    el("div", { class: "model-chips" }, ...(clh.models || []).map((m) => el("span", { class: "chip", title: m.id || "" }, m.label || m.id || m))),
+    chipsPlegados(clh.models || []),
     el("div", { class: "mono-small" }, clh.logged_in ? `modo ${clh.auth_mode || "subscription"}` : (clh.expired ? "El refresh de esta máquina ya no vale. Pulsa Login y termina el navegador; un access de 8 h caducado no es esto." : (clh.available ? "Binario listo. Login de suscripción Claude.ai." : "No encuentro ~/.local/bin/claude. Luego: curl -fsSL https://claude.ai/install.sh | bash  · Refresca el catálogo."))),
     harnessAuthButtons("claude", clh),
   ));
   hgrid.appendChild(el("div", { class: "prov" },
     el("div", { class: "p-head" }, el("span", { class: "p-name" }, "Cursor Agent"), el("span", { class: "status-badge " + (cu.logged_in ? "subscription" : (cuAvail ? "logged_out" : "off")) }, cu.logged_in ? "suscripción" : (cuAvail ? "sin login" : "ausente"))),
-    el("div", { class: "model-chips scroll" }, ...(cu.models || []).map((m) => el("span", { class: "chip", title: m.id || "" }, m.label || m.id || m))),
+    chipsPlegados(cu.models || []),
     el("div", { class: "mono-small" }, cu.logged_in ? `${(cu.models || []).length} modelos de la suscripción` : (cuAvail ? "Login de la cuenta Cursor. El run monta esa sesión." : "No encuentro agent. Luego: curl -fsS https://cursor.com/install | bash  · Refresca el catálogo.")),
     harnessAuthButtons("cursor", cu),
   ));
@@ -283,4 +283,27 @@ export async function openLogin(provider, method, opts) {
     paintUrls();
   });
   es.addEventListener("end", () => { term.textContent = (term.textContent || "") + "\n[login terminó]"; es.close(); stopKeys(); dropCatalog(); refreshHeader({ refreshDoctor: true }); if (state.view === "cuentas") renderCuentas($("#view")); });
+}
+
+
+// Con muchos modelos (Cursor pasa de 280) se enseñan los primeros y un botón para ver el resto:
+// así una tarjeta no estira a las de al lado
+const CHIPS_VISIBLES = 12;
+function chipsPlegados(models) {
+  const chip = (m) => el("span", { class: "chip", title: m.id || "" }, m.label || m.id || m);
+  const box = el("div", { class: "model-chips" }, ...models.slice(0, CHIPS_VISIBLES).map(chip));
+  if (models.length <= CHIPS_VISIBLES) return box;
+  const resto = models.length - CHIPS_VISIBLES;
+  const btn = el("button", { type: "button", class: "chip chip-mas", "aria-expanded": "false" }, `Ver los ${models.length}`);
+  btn.addEventListener("click", () => {
+    const abrir = btn.getAttribute("aria-expanded") !== "true";
+    btn.remove();
+    box.replaceChildren(...(abrir ? models : models.slice(0, CHIPS_VISIBLES)).map(chip), btn);
+    box.classList.toggle("scroll", abrir);
+    btn.setAttribute("aria-expanded", abrir ? "true" : "false");
+    btn.textContent = abrir ? "Ver menos" : `Ver los ${models.length}`;
+  });
+  box.appendChild(btn);
+  box.title = `${resto} más`;
+  return box;
 }

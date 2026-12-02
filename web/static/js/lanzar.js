@@ -1,4 +1,4 @@
-import { $, ICON, api, el, fmtBytes, runTitle, state, targetStr, toast } from "./lib.js";
+import { $, ICON, accesibles, api, el, fmtBytes, runTitle, state, targetStr, toast } from "./lib.js";
 import { HARNESS_CHOICES, catalogFresh, dropRuns, harnessReady, loadCatalog, loadRuns, refreshHeader, rememberLaunch, setView, watchUntilLive } from "./shell.js";
 import { fmtRunWhen } from "./runinfo.js";
 import { loadingBox } from "./rundetail.js";
@@ -290,6 +290,24 @@ export async function renderLanzar(view, gen) {
   persistToggle.addEventListener("click", () => { persist = !persist; persistToggle.classList.toggle("on", persist); });
   form.appendChild(el("div", { class: "ctf-box" }, persistToggle));
 
+  // Apagada en todo Aegis (AEGIS_CONSCIENCE=0): el interruptor no tendría efecto
+  const concienciaGlobal = !(state.doctor && state.doctor.conciencia_global === false);
+  let conscience = concienciaGlobal;
+  const conscienceToggle = el("div", { class: "toggle" + (conscience ? " on" : "") + (concienciaGlobal ? "" : " locked"), "aria-disabled": concienciaGlobal ? "false" : "true" },
+    el("div", { class: "tg-switch" }),
+    el("div", {}, el("div", { class: "tg-label" }, "Conciencia"),
+      el("div", { class: "tg-desc" },
+        concienciaGlobal
+          ? [el("b", {}, "Activada (por defecto): "), "un juez revisa el run cada 12–20 min y avisa, corta un bucle o pausa si el agente se atasca. ",
+             el("b", {}, "Desactivada: "), "sin revisiones ni cortes; siguen el timeout, el respaldo, Steer, Abortar y la comprobación de hallazgos. Se puede cambiar con el run en marcha."]
+          : "Apagada en todo Aegis (AEGIS_CONSCIENCE=0 en el servicio): no se puede activar por run.")));
+  conscienceToggle.addEventListener("click", () => {
+    if (!concienciaGlobal) return;
+    conscience = !conscience;
+    conscienceToggle.classList.toggle("on", conscience);
+  });
+  form.appendChild(el("div", { class: "ctf-box" }, conscienceToggle));
+
   form.appendChild(el("div", { class: "field" }, el("label", {}, "Nota del operador (prevalece sobre el plan)"),
     noteArea));
 
@@ -458,7 +476,7 @@ export async function renderLanzar(view, gen) {
       target: $("#f-target").value, mode, harness: harnessSel.value || "", model: v,
       model_id: ollamaPick ? v.slice("ollama/".length) : (vllmPick ? $("#f-modelid").value : ""),
       endpoint: ollamaPick ? (ol.endpoint || "") : (vllmPick ? $("#f-endpoint").value : ""),
-      title: $("#f-title").value, note: $("#f-note").value, timeout: $("#f-timeout").value || "6h", persist, authorized: true,
+      title: $("#f-title").value, note: $("#f-note").value, timeout: $("#f-timeout").value || "6h", persist, conscience, authorized: true,
       backup_harness: backupHarnessSel.value || "",
       backup_model: backupHarnessSel.value ? (backupModelSel.value || "") : "",
       ctf, flag_count: flagCount, flags: [],
@@ -523,7 +541,7 @@ export async function renderLanzar(view, gen) {
       msg.textContent = "target vacío: sin SSH hace falta una IP"; return;
     }
     if (vllmPick && !body.endpoint.trim()) { msg.textContent = "endpoint requerido para vLLM"; return; }
-    if (ollamaPick && !body.endpoint.trim()) { msg.textContent = "Ollama: guarda IP:puerto en Cuentas"; return; }
+    if (ollamaPick && !body.endpoint.trim()) { msg.textContent = "Ollama: guarda IP:puerto en Modelos"; return; }
     btn.setAttribute("disabled", "");
     let stagedInbox = "";
     try {
@@ -558,6 +576,22 @@ export async function renderLanzar(view, gen) {
   });
   form.appendChild(el("div", { style: "display:flex;gap:14px;align-items:center" }, btn, msg));
 
+  // Campos cortos de dos en dos: el botón Lanzar queda mucho más arriba
+  const juntar = (a, b) => {
+    const fa = a && a.closest(".field"), fb = b && b.closest(".field");
+    if (!fa || !fb || fa === fb) return;
+    const row = el("div", { class: "form-row" });
+    fa.before(row);
+    row.append(fa, fb);
+  };
+  juntar(form.querySelector("#f-target"), form.querySelector("#f-title"));
+  juntar(harnessSel, modelSel);
+  // Cada etiqueta, unida a su campo (lectores de pantalla y clic en la etiqueta)
+  form.querySelectorAll(".field").forEach((f) => {
+    const lab = f.querySelector(":scope > label"), ctl = f.querySelector(":scope > input[id], :scope > select[id], :scope > textarea[id]");
+    if (lab && ctl && !lab.htmlFor) lab.htmlFor = ctl.id;
+  });
+  accesibles(form);
   view.appendChild(form);
   fillModels();
   pickMode("full");
@@ -569,6 +603,10 @@ export async function renderLanzar(view, gen) {
     if (p.note) $("#f-note").value = p.note;
     if (p.timeout) $("#f-timeout").value = p.timeout;
     if (p.mode) pickMode(p.mode);
+    if (typeof p.conscience === "boolean" && concienciaGlobal) {
+      conscience = p.conscience;
+      conscienceToggle.classList.toggle("on", conscience);
+    }
     if (p.mode === "net") {
       exploitMgmt = !!p.exploit_mgmt;
       exploitMgmtToggle.classList.toggle("on", exploitMgmt);

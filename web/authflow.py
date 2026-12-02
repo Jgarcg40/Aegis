@@ -26,6 +26,7 @@ class LoginSession:
     fd: int
     started: float
     buffer: bytearray = field(default_factory=bytearray)
+    total: int = 0   # bytes recibidos desde el principio (el búfer solo guarda los últimos 256 KB)
     alive: bool = True
     exit_code: int | None = None
     lock: threading.Lock = field(default_factory=threading.Lock)
@@ -42,12 +43,34 @@ class LoginSession:
             return
         with self.lock:
             self.buffer.extend(data)
+            self.total += len(data)
             if len(self.buffer) > 262144:
                 del self.buffer[: len(self.buffer) - 262144]
 
     def snapshot(self) -> str:
         with self.lock:
             return self.buffer.decode("utf-8", "replace")
+
+    def desde(self, visto: int) -> tuple[str, int]:
+        """Lo llegado después de `visto` bytes y el total. Cuenta por bytes recibidos, no por el
+        largo del búfer: lleno a 256 KB ya no crece y la terminal web se quedaba congelada."""
+        with self.lock:
+            nuevos = min(self.total - visto, len(self.buffer))
+            if nuevos <= 0:
+                return "", visto
+            trozo = bytes(self.buffer[len(self.buffer) - nuevos:])
+            # Un carácter UTF-8 a medias se deja para la próxima vez (si no, saldría «�»)
+            corte = len(trozo)
+            for k in range(1, min(4, len(trozo)) + 1):
+                b = trozo[-k]
+                if b & 0xC0 == 0xC0:   # primer byte de un carácter de varios bytes
+                    largo = 2 if b < 0xE0 else 3 if b < 0xF0 else 4
+                    if largo > k:
+                        corte = len(trozo) - k
+                    break
+                if b < 0x80:
+                    break
+            return trozo[:corte].decode("utf-8", "replace"), self.total - (len(trozo) - corte)
 
     def write(self, text: str) -> None:
         if not self.alive:
@@ -58,18 +81,31 @@ class LoginSession:
             pass
 
     def _reap(self) -> None:
-        if not self.alive:
-            return
-        self.alive = False
+        with self.lock:
+            if not self.alive:
+                return
+            self.alive = False
+            fd, self.fd = self.fd, -1
         try:
-            pid, status = os.waitpid(self.pid, os.WNOHANG)
-            if pid:
-                self.exit_code = os.waitstatus_to_exitcode(status)
+            os.close(fd)
         except OSError:
             pass
+        # El hijo cierra la PTY un poco antes de salir: se le espera (si no, queda zombi) y,
+        # si no sale en 2 s, se mata
+        for _ in range(20):
+            try:
+                pid, status = os.waitpid(self.pid, os.WNOHANG)
+            except ChildProcessError:
+                return
+            if pid:
+                self.exit_code = os.waitstatus_to_exitcode(status)
+                return
+            time.sleep(0.1)
         try:
-            os.close(self.fd)
-        except OSError:
+            os.kill(self.pid, signal.SIGKILL)
+            _, status = os.waitpid(self.pid, 0)
+            self.exit_code = os.waitstatus_to_exitcode(status)
+        except (OSError, ChildProcessError):
             pass
 
     def close(self) -> None:
@@ -78,6 +114,23 @@ class LoginSession:
                 os.kill(self.pid, signal.SIGTERM)
             except OSError:
                 pass
+            # Se espera a que salga (si no, queda zombi); si no sale en 2 s, SIGKILL
+            for _ in range(20):
+                try:
+                    pid, status = os.waitpid(self.pid, os.WNOHANG)
+                except ChildProcessError:
+                    break
+                if pid:
+                    self.exit_code = os.waitstatus_to_exitcode(status)
+                    break
+                time.sleep(0.1)
+            else:
+                try:
+                    os.kill(self.pid, signal.SIGKILL)
+                    _, status = os.waitpid(self.pid, 0)
+                    self.exit_code = os.waitstatus_to_exitcode(status)
+                except (OSError, ChildProcessError):
+                    pass
         self._reap()
 
 

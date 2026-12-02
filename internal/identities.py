@@ -138,6 +138,13 @@ _COMO_SERVICE = re.compile(
     r"(www-data|root|apache|nginx|mysql|node|tomcat)['\"]?",
     re.I,
 )
+# «como nginx» solo es una cuenta si al lado hay ejecución en el objetivo («RCE como www-data»),
+# no en «responde como nginx real» o «corre como nginx»
+_COMO_EJECUCION = re.compile(
+    r"\b(?:rce|shell|webshell|ejecuci[oó]n|ejecut\w*|comandos?|commands?|code execution|"
+    r"executed|executing|sesi[oó]n|session|acceso|access|foothold|whoami|uid=\d+)\b",
+    re.I,
+)
 # /home/engineer/user.txt — el user de Linux está en la ruta, no en «como X».
 _HOME_USER = re.compile(r"/home/([A-Za-z_][A-Za-z0-9._$-]{1,31})/")
 # `echo bestfriends | su haris -c 'id'` — clave validada, no un intento fallido.
@@ -1978,6 +1985,8 @@ def _from_finding(
             name = (m.group(1) or "").strip().rstrip(".,;:!?")
             key = name.lower()
             if not name or key in seen_como:
+                continue
+            if rx is _COMO_SERVICE and not _COMO_EJECUCION.search(id_blob[max(0, m.start() - 60):m.start()]):
                 continue
             if not _ascii_name_complete(id_blob, m.end(1)):
                 continue

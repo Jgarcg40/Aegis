@@ -10,6 +10,7 @@ import json
 import os
 import re
 import shutil
+import stat
 import subprocess
 import tempfile
 import time
@@ -19,6 +20,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
+from internal.escritura import escribir, escribir_atomico
 from internal.flagspec import clean_flags
 
 FIRST_REVIEW_S = 20 * 60
@@ -55,6 +57,8 @@ META_NAME = "CONSCIENCE.json"
 MD_NAME = "CONSCIENCE.md"
 CUT_NAME = ".conscience-cut"
 PAUSE_NAME = ".conscience-pause"
+# Interruptor por run, en data/host/<id>: el contenedor no puede apagar a su supervisor
+SWITCH_NAME = "conciencia.json"
 CUT_STEER = (
     "Sesión nueva tras un atasco. No reinicies ni rehagas lo ya cubierto.\n"
     "El estado está en RESUME.md, STATE.md, engagement.json y findings/.\n"
@@ -76,12 +80,53 @@ def _iso(ts: float) -> str:
     return datetime.fromtimestamp(ts, timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
 
 
+def _leer_seguro(path: Path, cap: int | None = None, cola: bool = False) -> bytes | None:
+    """Lee un fichero del run sin seguir enlaces: el contenedor escribe en esa carpeta y un
+    enlace llevaría al host a leer (y pasar al juez) ficheros suyos. Solo ficheros normales."""
+    try:
+        fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+    except OSError:
+        return None
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode):
+            return None
+        if cap is not None and cola and st.st_size > cap:
+            os.lseek(fd, st.st_size - cap, os.SEEK_SET)
+        with os.fdopen(fd, "rb", closefd=False) as fh:
+            return fh.read(cap) if cap is not None else fh.read()
+    except OSError:
+        return None
+    finally:
+        os.close(fd)
+
+
+def _texto_seguro(path: Path, cap: int | None = None, cola: bool = False) -> str:
+    raw = _leer_seguro(path, cap, cola)
+    return raw.decode("utf-8", errors="replace") if raw is not None else ""
+
+
+def _ruta_cfg(cfg: dict[str, Any], clave: str) -> Path | None:
+    """Ruta de la config del juez; vacía es «sin ruta» (Path("") sería la carpeta actual)."""
+    raw = str(cfg.get(clave) or "").strip()
+    return Path(raw) if raw else None
+
+
+def _dentro(path: Path, raiz: Path) -> bool:
+    """Si la ruta real sigue dentro de la raíz (ninguna carpeta intermedia es un enlace fuera)."""
+    try:
+        return Path(os.path.realpath(path)).is_relative_to(Path(os.path.realpath(raiz)))
+    except OSError:
+        return False
+
+
 def _read_json(path: Path) -> dict[str, Any]:
-    if not path.is_file():
+    raw = _leer_seguro(path)
+    if raw is None:
         return {}
     try:
-        data = json.loads(path.read_text(encoding="utf-8", errors="replace"))
-    except (OSError, json.JSONDecodeError):
+        data = json.loads(raw.decode("utf-8", errors="replace"))
+    except json.JSONDecodeError:
         return {}
     return data if isinstance(data, dict) else {}
 
@@ -140,6 +185,9 @@ def public_status(
         phase = "overdue"
     else:
         phase = "ok"
+    activa = activa_en_run(out_dir)
+    if not ended and not activa and phase != "dead":
+        phase = "off"   # apagada a propósito: ni pendiente ni atrasada
     return {
         "reviews": reviews,
         "next_ts": next_ts,
@@ -152,15 +200,14 @@ def public_status(
         "watcher": bool(watcher),
         "has_briefing": (out_dir / MD_NAME).is_file(),
         "enabled": enabled(),
+        "activa": activa,
         "history": list(meta.get("history") or [])[-16:],
     }
 
 
 def save_meta(out_dir: Path, meta: dict[str, Any]) -> None:
-    dest = out_dir / META_NAME
-    tmp = dest.with_name(dest.name + ".tmp")  # atómico: un crash a mitad no corrompe
-    tmp.write_text(json.dumps(meta, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
-    tmp.replace(dest)
+    # atómico y sin seguir enlaces (out/ la escribe también el contenedor)
+    escribir_atomico(out_dir / META_NAME, json.dumps(meta, indent=2, ensure_ascii=False) + "\n")
 
 
 def _push_history(
@@ -363,9 +410,7 @@ def pack_findings(out_dir: Path) -> list[dict[str, Any]]:
 def pack_state(out_dir: Path) -> dict[str, Any]:
     st = _read_json(out_dir / "engagement.json")
     state_md = ""
-    md = out_dir / "STATE.md"
-    if md.is_file():
-        state_md = md.read_text(encoding="utf-8", errors="replace")[:8000]
+    state_md = _texto_seguro(out_dir / "STATE.md", 8000)
     return {
         "phase": st.get("phase"),
         "layer": st.get("layer"),
@@ -512,7 +557,7 @@ def summarize_console(out_dir: Path, console_off: int) -> tuple[str, int]:
     path = out_dir / "console.log"
     if not path.is_file():
         return "(sin consola)", 0
-    data = path.read_bytes()
+    data = _leer_seguro(path) or b""
     # Cola del fichero entero: console_off solo marca «ya vimos esto» en meta.
     # Un delta de 80 KB se comía el foothold y dejaba solo la cola (pip/bloodyAD).
     _ = console_off
@@ -521,8 +566,8 @@ def summarize_console(out_dir: Path, console_off: int) -> tuple[str, int]:
     cmds, intents = extract_console_events(text)
     hits = extract_console_hits(text)
     audit = out_dir / ".audit" / "commands.jsonl"
-    if audit.is_file():
-        for line in audit.read_text(encoding="utf-8", errors="replace").splitlines()[-CMD_KEEP:]:
+    if audit.is_file() and _dentro(audit, out_dir):
+        for line in _texto_seguro(audit, 2_000_000, cola=True).splitlines()[-CMD_KEEP:]:
             try:
                 rec = json.loads(line)
             except json.JSONDecodeError:
@@ -586,7 +631,7 @@ def pack_previous_brief(out_dir: Path) -> str:
     if not path.is_file():
         return ""
     try:
-        return path.read_text(encoding="utf-8", errors="replace")[:3000]
+        return _texto_seguro(path, 3000)
     except OSError:
         return ""
 
@@ -597,36 +642,30 @@ _WS_CONSOLE = 2_000_000
 
 
 def _copy_tail(src: Path, dest: Path, cap: int) -> None:
-    if not src.is_file():
-        return
-    try:
-        data = src.read_bytes()
-    except OSError:
+    data = _leer_seguro(src, cap, cola=True)
+    if data is None:
         return
     dest.parent.mkdir(parents=True, exist_ok=True)
-    dest.write_bytes(data[-cap:] if len(data) > cap else data)
+    dest.write_bytes(data)
 
 
 def _copy_capped(src: Path, dest: Path, cap: int) -> None:
-    if not src.is_file():
-        return
-    try:
-        data = src.read_bytes()[:cap]
-    except OSError:
+    data = _leer_seguro(src, cap)
+    if data is None:
         return
     dest.parent.mkdir(parents=True, exist_ok=True)
     dest.write_bytes(data)
 
 
 def _copy_tree_text(src: Path, dest: Path) -> None:
-    if not src.is_dir():
+    if src.is_symlink() or not src.is_dir():
         return
     try:
         paths = sorted(src.rglob("*"))
     except OSError:
         return
     for path in paths:
-        if not path.is_file():
+        if path.is_symlink() or not path.is_file() or not _dentro(path, src):
             continue
         if path.suffix.lower() not in _WS_TEXT:
             continue
@@ -657,19 +696,18 @@ def _sanitize_finding_card(src: Path, dest: Path) -> None:
 
 def _copy_finding_cards(src: Path, dest: Path) -> None:
     """Solo fichas JSON, sin proof ni blobs findings/F-xxx/."""
-    if not src.is_dir():
+    if src.is_symlink() or not src.is_dir():
         return
     dest.mkdir(parents=True, exist_ok=True)
     for path in sorted(src.glob("F-*.json")):
-        if path.is_file():
+        if not path.is_symlink() and path.is_file():
             _sanitize_finding_card(path, dest / path.name)
 
 
 def review_ws_root(out_dir: Path) -> Path:
     """Fuera del run: si el juez hace ls .. no cae en findings/ vivos."""
-    meta = _read_json(out_dir / "meta.json")
-    rid = str(meta.get("run_id") or out_dir.name)
-    safe = re.sub(r"[^A-Za-z0-9._-]+", "-", rid).strip("-.")[:48] or "run"
+    # El nombre sale de la carpeta del run, no de meta.json (lo escribe el contenedor)
+    safe = re.sub(r"[^A-Za-z0-9._-]+", "-", Path(out_dir).name).strip("-.")[:48] or "run"
     return Path(tempfile.gettempdir()) / f"aegis-conscience-{safe}"
 
 
@@ -679,6 +717,8 @@ def prepare_review_ws(out_dir: Path) -> Path:
     if stale.exists():
         shutil.rmtree(stale, ignore_errors=True)
     root = review_ws_root(out_dir)
+    root.mkdir(parents=True, exist_ok=True)
+    os.chmod(root, 0o700)   # en /tmp: lo del run no lo lee otro usuario
     dest = root / "run"
     if dest.exists():
         shutil.rmtree(dest, ignore_errors=True)
@@ -831,6 +871,8 @@ def fail_detail(raw: str, blocked: bool) -> str:
     if blocked:
         return "cuota o salvaguarda del modelo"
     blob = (raw or "").strip()
+    if not blob and _JUEZ_NO_CORRE:
+        return _JUEZ_NO_CORRE
     if not blob:
         return "sin respuesta (timeout o error)"
     low = blob.lower()
@@ -842,18 +884,26 @@ def fail_detail(raw: str, blocked: bool) -> str:
     return "sin veredicto"
 
 
+def _ultima(out_dir: Path) -> Path:
+    """Última respuesta del juez (para depurar), en la carpeta del host."""
+    d = host_dir(out_dir)
+    d.mkdir(parents=True, exist_ok=True)
+    return d / ".conscience-last.txt"
+
+
 def _write_last(path: Path, text: str) -> None:
     try:
-        path.write_text((text or "")[:80_000], encoding="utf-8", errors="replace")
+        fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC | os.O_NOFOLLOW, 0o600)
+        with os.fdopen(fd, "w", encoding="utf-8", errors="replace") as fh:
+            fh.write((text or "")[:80_000])
     except OSError:
         pass
 
 
 def judge_xdg(cfg: dict[str, Any], out_dir: Path) -> Path:
     """XDG propio del juez. El del agente es root en el contenedor: el host no escribe."""
-    meta = _read_json(out_dir / "meta.json")
-    rid = str(meta.get("run_id") or out_dir.name)
-    safe = re.sub(r"[^A-Za-z0-9._-]+", "-", rid).strip("-.")[:48] or "run"
+    # El nombre sale de la carpeta del run, no de meta.json (lo escribe el contenedor)
+    safe = re.sub(r"[^A-Za-z0-9._-]+", "-", Path(out_dir).name).strip("-.")[:48] or "run"
     dest = Path(tempfile.gettempdir()) / f"aegis-conscience-xdg-{safe}"
     dest.mkdir(parents=True, exist_ok=True)
     try:
@@ -970,14 +1020,18 @@ def write_conscience_steer(out_dir: Path, text: str) -> bool:
     """Escribe STEER.md. No pisa un steer del operador; sí actualiza el propio."""
     dest = out_dir / "STEER.md"
     body = text if text.endswith("\n") else text + "\n"
+    if dest.is_symlink():
+        return False
     if dest.is_file():
-        try:
-            cur = dest.read_text(encoding="utf-8", errors="replace")
-        except OSError:
+        raw = _leer_seguro(dest)
+        if raw is None:
             return False
-        if not conscience_authored_steer(cur):
+        if not conscience_authored_steer(raw.decode("utf-8", errors="replace")):
             return False
-    dest.write_text(body, encoding="utf-8")
+    try:
+        escribir(dest, body)
+    except OSError:
+        return False
     return True
 
 
@@ -1009,7 +1063,7 @@ def note_refuse_turn(out_dir: Path) -> bool:
     if not marker.is_file():
         return False
     try:
-        raw = marker.read_text(encoding="utf-8", errors="replace").strip()
+        raw = _texto_seguro(marker, 4000).strip()
         marker.unlink()
     except OSError:
         return False
@@ -1042,15 +1096,13 @@ def _append_console(out_dir: Path, line: str) -> None:
         line += "\n"
     path = out_dir / "console.log"
     try:
-        with path.open("a", encoding="utf-8") as fh:
-            fh.write(line)
-            fh.flush()
+        escribir(path, line, anadir=True)
         return
     except OSError:
         pass
-    name = str(_read_json(out_dir / "meta.json").get("container") or "").strip()
-    if not name:
-        return
+    # El nombre sale del id del run (la carpeta): meta.json lo puede escribir el contenedor
+    from internal.sandbox import container_name
+    name = container_name(Path(out_dir).name)
     try:
         subprocess.run(
             ["docker", "exec", "-i", name, "tee", "-a", "/run/aegis/out/console.log"],
@@ -1102,28 +1154,45 @@ def write_backend(
     codex_home: Path | None = None,
     cursor_bin: Path | None = None,
     xdg_data_home: Path | None = None,
+    backup_harness: str = "",
+    backup_model: str = "",
 ) -> Path:
-    """El juez usa la misma cuenta/harness que el run. Sin campo extra en Lanzar."""
-    dest = Path(out_dir) / ".conscience-backend.json"
-    dest.write_text(
-        json.dumps(
-            {
-                "harness": harness,
-                "model": model,
-                "claude_bin": str(claude_bin) if claude_bin else "",
-                "claude_home": str(claude_home) if claude_home else "",
-                "codex_bin": str(codex_bin) if codex_bin else "",
-                "codex_home": str(codex_home) if codex_home else "",
-                "cursor_bin": str(cursor_bin) if cursor_bin else "",
-                "xdg_data_home": str(xdg_data_home) if xdg_data_home else "",
-            },
-            indent=2,
-        )
-        + "\n",
-        encoding="utf-8",
-    )
-    dest.chmod(0o600)
+    """El juez usa la misma cuenta/harness que el run. Sin campo extra en Lanzar.
+    Va fuera de la carpeta del run: el contenedor la monta en escritura."""
+    dest = backend_file(out_dir)
+    dest.parent.mkdir(parents=True, exist_ok=True)
+    dest.parent.chmod(0o700)
+    datos = {
+        "harness": harness,
+        "model": model,
+        "claude_bin": str(claude_bin) if claude_bin else "",
+        "claude_home": str(claude_home) if claude_home else "",
+        "codex_bin": str(codex_bin) if codex_bin else "",
+        "codex_home": str(codex_home) if codex_home else "",
+        "cursor_bin": str(cursor_bin) if cursor_bin else "",
+        "xdg_data_home": str(xdg_data_home) if xdg_data_home else "",
+        # El respaldo que se eligió al lanzar: el juez solo pasa a ese (ver active_backup)
+        "backup_harness": (backup_harness or "").strip().lower(),
+        "backup_model": (backup_model or "").strip(),
+    }
+    tmp = dest.with_name(dest.name + ".tmp")
+    tmp.unlink(missing_ok=True)
+    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+    with os.fdopen(fd, "w", encoding="utf-8") as fh:
+        fh.write(json.dumps(datos, indent=2) + "\n")
+    os.replace(tmp, dest)
     return dest
+
+
+def host_dir(out_dir: Path) -> Path:
+    """Carpeta de un run que solo ve el host: data/host/<id>. data/runs/<id> la monta el
+    contenedor en escritura, así que nada de lo que el host ejecuta o en lo que confía va ahí."""
+    out = Path(out_dir)
+    return out.parent.parent / "host" / out.name
+
+
+def backend_file(out_dir: Path) -> Path:
+    return host_dir(out_dir) / ".conscience-backend.json"
 
 
 _BACKUP_HARNESSES = frozenset({"claude", "codex", "cursor", "opencode"})
@@ -1135,14 +1204,16 @@ def active_backup(out_dir: Path) -> tuple[str, str] | None:
     """(harness, modelo) del respaldo si el run ya pasó a él. El entrypoint deja
     `.backup-used` («fecha harness modelo») y lo borra al volver al principal.
     Está en out/, que el contenedor puede escribir: solo vale un harness conocido."""
-    try:
-        parts = (Path(out_dir) / ".backup-used").read_text(encoding="utf-8", errors="replace").split()
-    except OSError:
-        return None
+    parts = _texto_seguro(Path(out_dir) / ".backup-used", 1000).split()
     if len(parts) < 3:
         return None
     harness, model = parts[1].strip().lower(), parts[2].strip()
     if harness not in _BACKUP_HARNESSES or not _BACKUP_MODEL_RE.match(model):
+        return None
+    # Solo el respaldo elegido al lanzar (guardado por el host): el contenedor no puede escoger
+    # otro harness para el juez. Los runs de antes de guardarlo siguen como estaban.
+    cfg = _read_json(backend_file(Path(out_dir)))
+    if "backup_model" in cfg and (harness, model) != (cfg.get("backup_harness") or "", cfg.get("backup_model") or ""):
         return None
     return harness, model
 
@@ -1161,7 +1232,7 @@ def load_run_backend(out_dir: Path | None) -> dict[str, Any]:
 
 
 def _primary_backend(out_dir: Path) -> dict[str, Any]:
-    cfg = _read_json(Path(out_dir) / ".conscience-backend.json")
+    cfg = _read_json(backend_file(Path(out_dir)))
     if cfg.get("harness") and cfg.get("model"):
         return cfg
     meta = _read_json(Path(out_dir) / "meta.json")
@@ -1277,6 +1348,13 @@ def _call_harness_prompt(
     h = str(cfg.get("harness") or "")
     if not h:
         return ""
+    if cwd is None:
+        vacia = Path(tempfile.mkdtemp(prefix="aegis-juez-vacio-"))
+        try:
+            return _call_harness_prompt(out_dir, prompt, cwd=vacia, timeout=timeout,
+                                        model=model, harness=harness)
+        finally:
+            shutil.rmtree(vacia, ignore_errors=True)
     if h == "claude":
         return _shot_claude(cfg, prompt, cwd=cwd, timeout=timeout)
     if h == "codex":
@@ -1321,7 +1399,21 @@ def _call_harness(out_dir: Path, user: str) -> str:
         + "\n\nDATOS DEL RUN:\n"
         + user
     )
-    return _call_harness_prompt(out_dir, prompt, cwd=ws, timeout=HARNESS_REVIEW_S)
+    try:
+        return _call_harness_prompt(out_dir, prompt, cwd=ws, timeout=HARNESS_REVIEW_S)
+    finally:
+        shutil.rmtree(ws, ignore_errors=True)   # copia del run en /tmp: no se queda
+
+
+def limpiar_juez(out_dir: Path) -> None:
+    """Al acabar el run: fuera las copias y sesiones del juez de este run (/tmp y la copia
+    de la sesión de Codex en ~/.cache/aegis/codex-judge)."""
+    out_dir = Path(out_dir)
+    safe = re.sub(r"[^A-Za-z0-9._-]+", "-", out_dir.name).strip("-.")[:48] or "run"
+    for d in (review_ws_root(out_dir),
+              Path(tempfile.gettempdir()) / f"aegis-conscience-xdg-{safe}",
+              Path.home() / ".cache" / "aegis" / "codex-judge" / safe):
+        shutil.rmtree(d, ignore_errors=True)
 
 
 def call_llm_text(
@@ -1356,11 +1448,8 @@ def _shot_cursor(
 ) -> str:
     from internal.cursorcli import wrapper_bin
 
-    bin_p = Path(str(cfg.get("cursor_bin") or ""))
-    if not bin_p.is_file():
-        found = wrapper_bin()
-        bin_p = found if found is not None else bin_p
-    if not bin_p.is_file():
+    bin_p = wrapper_bin()
+    if bin_p is None or not bin_p.is_file():
         return ""
     from internal.cursorcli import agent_env
 
@@ -1393,19 +1482,26 @@ def _shot_claude(
     cwd: Path | None = None,
     timeout: int | None = None,
 ) -> str:
-    bin_p = Path(str(cfg.get("claude_bin") or ""))
-    home = Path(str(cfg.get("claude_home") or ""))
-    if not bin_p.is_file():
+    from internal.claude import rust_bin
+
+    # El binario es siempre el del host: no sale de ningún fichero que el contenedor pueda tocar
+    bin_p = rust_bin()
+    home = _ruta_cfg(cfg, "claude_home")
+    if bin_p is None:
         return ""
     env = os.environ.copy()
     env["IS_SANDBOX"] = "1"
     env["CLAUDE_CODE_SANDBOXED"] = "1"
-    if home.is_dir():
+    if home is not None and home.is_dir():
         env["CLAUDE_CONFIG_DIR"] = str(home / ".claude") if (home / ".claude").is_dir() else str(home)
     model = _harness_model(str(cfg.get("model") or ""))
+    # El home es el mismo que monta el contenedor (comparten el refresh de la sesión): sin
+    # hooks, MCP, plugins ni CLAUDE.md de ahí, que el contenedor podría haber puesto
     args = [
         str(bin_p),
         "--print",
+        "--safe-mode",
+        "--strict-mcp-config",
         "--dangerously-skip-permissions",
         "--permission-mode",
         "bypassPermissions",
@@ -1428,19 +1524,18 @@ def _tmpish_path(path: Path) -> bool:
 
 def _codex_side_home(cfg: dict[str, Any], out_dir: Path) -> Path:
     """CODEX_HOME del juez: nunca /tmp (Codex no crea helpers ahí)."""
-    raw = Path(str(cfg.get("codex_home") or ""))
-    if raw.is_dir() and not _tmpish_path(raw):
+    raw = _ruta_cfg(cfg, "codex_home")
+    if raw is not None and raw.is_dir() and not _tmpish_path(raw):
         return raw
-    meta = _read_json(out_dir / "meta.json")
-    rid = str(meta.get("run_id") or out_dir.name)
-    safe = re.sub(r"[^A-Za-z0-9._-]+", "-", rid).strip("-.")[:48] or "run"
+    # El nombre sale de la carpeta del run, no de meta.json (lo escribe el contenedor)
+    safe = re.sub(r"[^A-Za-z0-9._-]+", "-", Path(out_dir).name).strip("-.")[:48] or "run"
     dest = Path.home() / ".cache" / "aegis" / "codex-judge" / safe
     dest.mkdir(parents=True, exist_ok=True)
     try:
         os.chmod(dest, 0o700)
     except OSError:
         pass
-    src = raw / "auth.json" if (raw / "auth.json").is_file() else Path()
+    src = raw / "auth.json" if raw is not None and (raw / "auth.json").is_file() else Path()
     if not src.is_file():
         from internal.codex import host_auth_path
 
@@ -1508,13 +1603,18 @@ def _shot_codex(
     cwd: Path | None = None,
     timeout: int | None = None,
 ) -> str:
-    bin_p = Path(str(cfg.get("codex_bin") or ""))
-    if not bin_p.is_file():
+    from internal.codex import rust_bin as codex_bin
+
+    bin_p = codex_bin()
+    if bin_p is None or not bin_p.is_file():
         return ""
-    last = out_dir / ".conscience-last.txt"
+    # Su respuesta va a una carpeta temporal de este disparo: lo que se monta en escritura no
+    # puede ser data/host/<id>, donde está la config del juez
+    salida = Path(tempfile.mkdtemp(prefix="aegis-juez-salida-"))
+    last = salida / "last.txt"
     env = os.environ.copy()
     env["CODEX_HOME"] = str(_codex_side_home(cfg, out_dir))
-    work = Path(cwd) if cwd is not None else out_dir
+    work = Path(cwd) if cwd is not None else review_ws_root(out_dir)
     work.mkdir(parents=True, exist_ok=True)
     model = _harness_model(str(cfg.get("model") or ""))
     # Juez/comprobador/informe: no el sandbox del agente. Claude/OpenCode no pasan por aquí.
@@ -1545,10 +1645,13 @@ def _shot_codex(
     if model:
         args += ["--model", model]
     args.append(framed)
-    stdout = _run_cmd(args, env, cwd=work, timeout=timeout)
-    text = _codex_extract_text(last, stdout)
+    try:
+        stdout = _run_cmd(args, env, cwd=work, timeout=timeout, rw=[salida])
+        text = _codex_extract_text(last, stdout)
+    finally:
+        shutil.rmtree(salida, ignore_errors=True)
     if text:
-        _write_last(last, text)
+        _write_last(_ultima(out_dir), text)
     return text
 
 
@@ -1579,8 +1682,155 @@ def _shot_opencode(
         env,
         cwd=ws,
         timeout=timeout,
-        last_path=out_dir / ".conscience-last.txt",
+        last_path=_ultima(out_dir),
     )
+
+
+# --- El juez corre en un contenedor desechable ---
+# Lee lo que deja el objetivo (consola, loot, fichas) y su harness va con los permisos abiertos:
+# una inyección de prompt podría hacerle ejecutar cosas. Corre en un contenedor de usar y tirar,
+# red bridge (solo sale a internet, hacia el proveedor del modelo), sin capacidades, con límites,
+# raíz de solo lectura y, montado en las mismas rutas que en el host: el programa del harness (ro),
+# su sesión (rw: el token se renueva) y la copia que revisa (ro). Nada más del home.
+# AEGIS_JUEZ_EN_HOST=1 lo vuelve a lanzar en el host (solo para diagnosticar).
+_JUEZ_ENV = ("HOME", "CLAUDE_CONFIG_DIR", "CODEX_HOME", "XDG_DATA_HOME", "XDG_CONFIG_HOME",
+             "IS_SANDBOX", "CLAUDE_CODE_SANDBOXED", "CURSOR_INVOKED_AS", "LANG", "LC_ALL", "TERM")
+
+
+RED_JUEZ = "aegis-juez"
+_JUEZ_NO_CORRE = ""   # por qué el último disparo no llegó a lanzarse (va a la consola)
+
+
+def _red_juez() -> str:
+    """aegis-juez (puente br-aegis-juez, con el cortafuegos de contrib/juez-firewall.sh: sin LAN,
+    sin Tailscale y sin el host). Si no existe, "" y el juez no corre: el bridge normal llega a
+    la LAN. AEGIS_JUEZ_RED elige otra red a propósito."""
+    elegida = (os.environ.get("AEGIS_JUEZ_RED") or "").strip()
+    if elegida:
+        return elegida
+    try:
+        r = subprocess.run(["docker", "network", "inspect", RED_JUEZ], capture_output=True, timeout=10)
+        return RED_JUEZ if r.returncode == 0 else ""
+    except (OSError, subprocess.SubprocessError):
+        return ""
+
+
+def _imagen_juez() -> str:
+    try:
+        from internal.config import load_config
+
+        return load_config().image or "aegis-runner:latest"
+    except Exception:  # noqa: BLE001
+        return "aegis-runner:latest"
+
+
+def _juez_en_host() -> bool:
+    """Solo a propósito (AEGIS_JUEZ_EN_HOST=1). Sin Docker el juez no corre: no cae al host."""
+    return os.environ.get("AEGIS_JUEZ_EN_HOST", "") == "1"
+
+
+# Nunca se montan: el home entero (o lo que lo contiene) ni lo que guarda llaves y tokens
+_NO_MONTAR = (".ssh", ".gnupg", ".config/gh", ".config/gitea", ".aws", ".kube", ".docker")
+
+
+def _montaje_valido(ruta: Path) -> bool:
+    if not ruta.is_absolute():
+        return False
+    real = Path(os.path.realpath(ruta))
+    home = Path(os.path.realpath(Path.home()))
+    if home.is_relative_to(real):   # «/», «/home», el propio home
+        return False
+    if any(real.is_relative_to(home / d) for d in _NO_MONTAR):
+        return False
+    # data/host/<id> guarda la config del juez y lo que el host ejecuta
+    return not any(p.name == "host" and (p.parent / "runs").is_dir() for p in [real, *real.parents])
+
+
+def _limpiar_jueces_vencidos() -> None:
+    """Quita contenedores del juez que siguen vivos pasada su hora (el proceso que los lanzó
+    murió sin borrarlos)."""
+    try:
+        r = subprocess.run(["docker", "ps", "-a", "--filter", "label=aegis.juez.hasta",
+                            "--format", '{{.Names}} {{.Label "aegis.juez.hasta"}}'],
+                           capture_output=True, text=True, timeout=15)
+    except (OSError, subprocess.SubprocessError):
+        return
+    ahora = time.time()
+    for linea in (r.stdout or "").splitlines():
+        partes = linea.split()
+        if len(partes) == 2 and partes[0].startswith("aegis-juez-"):
+            try:
+                vencido = float(partes[1]) < ahora
+            except ValueError:
+                vencido = True
+            if vencido:
+                subprocess.run(["docker", "rm", "-f", partes[0]], capture_output=True, timeout=30)
+
+
+def _orden_contenedor(args: list[str], env: dict[str, str], cwd: Path | None,
+                      rw: list[Path], red: str = "", hasta: float = 0.0) -> tuple[list[str], Path, str]:
+    """docker run … para el comando del juez. Devuelve la orden, el env-file (0600, se borra
+    al acabar) y el nombre del contenedor."""
+    import secrets
+
+    binario = Path(os.path.realpath(args[0]))
+    lectura: set[Path] = set()
+    # El programa del harness vive en el home (~/.local/share/claude, ~/.opencode…): se monta su
+    # carpeta. Uno del sistema (/usr/bin…) se usa el de la imagen, nunca se monta el del host.
+    if binario.is_relative_to(Path.home()):
+        lectura.add(binario.parent)
+    escritura: set[Path] = set()
+    if cwd is not None:
+        lectura.add(Path(cwd))
+    entorno: dict[str, str] = {}
+    for k in _JUEZ_ENV:
+        if env.get(k):
+            entorno[k] = env[k]
+    # Lo que el juez cambia respecto al host: su sesión, en escritura
+    home_host = os.environ.get("HOME", "")
+    if entorno.get("HOME") == home_host:
+        entorno.pop("HOME")   # el home del host no se monta
+    if entorno.get("CLAUDE_CONFIG_DIR"):
+        cc = Path(entorno["CLAUDE_CONFIG_DIR"])
+        raiz = cc.parent if cc.name == ".claude" else cc   # ahí está también .claude.json
+        escritura.add(raiz)
+        entorno["HOME"] = str(raiz)
+    for k in ("CODEX_HOME", "XDG_DATA_HOME"):
+        if entorno.get(k):
+            escritura.add(Path(entorno[k]))
+    if entorno.get("HOME") and not entorno.get("CLAUDE_CONFIG_DIR"):
+        escritura.add(Path(entorno["HOME"]))
+    if entorno.get("XDG_CONFIG_HOME"):
+        # Cursor guarda su sesión en ~/.config/cursor: solo esa carpeta, no todo ~/.config
+        escritura.add(Path(entorno["XDG_CONFIG_HOME"]) / "cursor")
+    escritura.update(rw)
+    entorno.setdefault("HOME", "/tmp/juez-home")
+    nombre = "aegis-juez-" + secrets.token_hex(6)
+    for ruta in lectura | escritura:
+        if not _montaje_valido(ruta):
+            raise ValueError(f"montaje no permitido para el juez: {ruta}")
+    orden = ["docker", "run", "--rm", "--name", nombre, "-i",
+             "--label", f"aegis.juez.hasta={int(hasta or time.time() + 3600)}",
+             "--network", red or _red_juez(), "--cap-drop", "ALL", "--security-opt", "no-new-privileges",
+             "--memory", "2g", "--cpus", "1.5", "--pids-limit", "512",
+             "--read-only", "--tmpfs", "/tmp:rw,size=512m,mode=1777",
+             "--user", f"{os.getuid()}:{os.getgid()}", "--entrypoint", str(binario)]
+    for ruta in sorted(lectura - escritura):
+        if ruta.exists():
+            orden += ["--mount", f"type=bind,src={ruta},dst={ruta},readonly"]
+    for ruta in sorted(escritura):
+        if ruta.exists():
+            orden += ["--mount", f"type=bind,src={ruta},dst={ruta}"]
+    if cwd is not None:
+        orden += ["-w", str(cwd)]
+    # Las variables van en un fichero 0600, no en la línea de órdenes (se verían en docker inspect)
+    fd, ruta_env = tempfile.mkstemp(prefix="aegis-juez-", suffix=".env")
+    with os.fdopen(fd, "w", encoding="utf-8") as fh:
+        for k, v in entorno.items():
+            if "\n" not in v:   # --env-file no admite valores de varias líneas
+                fh.write(f"{k}={v}\n")
+    orden += ["--env-file", ruta_env, _imagen_juez(), *args[1:]]
+    return orden, Path(ruta_env), nombre
 
 
 def _run_cmd(
@@ -1590,6 +1840,7 @@ def _run_cmd(
     cwd: Path | None = None,
     timeout: int | None = None,
     last_path: Path | None = None,
+    rw: list[Path] | None = None,
 ) -> str:
     def _chunk(val: Any) -> str:
         if val is None:
@@ -1600,6 +1851,33 @@ def _run_cmd(
             return bytes(val).decode("utf-8", errors="replace")
         return str(val)
 
+    ruta_env: Path | None = None
+    nombre = ""
+    limite = LLM_TIMEOUT_S if timeout is None else timeout
+    if not _juez_en_host():
+        motivo = ""
+        red = ""
+        if shutil.which("docker") is None:
+            motivo = "sin Docker el juez no corre (AEGIS_JUEZ_EN_HOST=1 lo lanza en el host)"
+        else:
+            _limpiar_jueces_vencidos()
+            red = _red_juez()
+            if not red:
+                motivo = ("falta la red aislada aegis-juez: sudo bash contrib/juez-firewall.sh "
+                          "--instalar (o ./install.sh)")
+        if not motivo:
+            try:
+                args, ruta_env, nombre = _orden_contenedor(
+                    args, env, cwd, list(rw or []), red=red, hasta=time.time() + limite + 120)
+            except ValueError as exc:
+                motivo = str(exc)
+        global _JUEZ_NO_CORRE
+        _JUEZ_NO_CORRE = motivo
+        if motivo:
+            if last_path is not None:
+                _write_last(last_path, motivo)
+            return ""
+        env, cwd = dict(os.environ), None
     try:
         proc = subprocess.run(
             args,
@@ -1607,9 +1885,11 @@ def _run_cmd(
             cwd=str(cwd) if cwd is not None else None,
             capture_output=True,
             text=True,
-            timeout=LLM_TIMEOUT_S if timeout is None else timeout,
+            timeout=limite,
         )
     except subprocess.TimeoutExpired as exc:
+        if nombre:
+            subprocess.run(["docker", "rm", "-f", nombre], capture_output=True, timeout=30)
         text = (_chunk(exc.stdout).strip() or _chunk(exc.stderr).strip() or "[timeout]")
         if last_path is not None:
             _write_last(last_path, text)
@@ -1618,6 +1898,9 @@ def _run_cmd(
         if last_path is not None:
             _write_last(last_path, str(exc))
         return ""
+    finally:
+        if ruta_env is not None:
+            ruta_env.unlink(missing_ok=True)
     text = (proc.stdout or "").strip() or (proc.stderr or "").strip()
     if last_path is not None:
         _write_last(last_path, text)
@@ -1698,6 +1981,32 @@ def _logc(out_dir: Path, msg: str) -> None:
     _append_console(out_dir, f"{_iso(_now())} [aegis] — {msg} —\n")
 
 
+def activa_en_run(out_dir: Path) -> bool:
+    """Si la conciencia revisa este run (por defecto sí)."""
+    return _read_json(host_dir(Path(out_dir)) / SWITCH_NAME).get("activa", True) is not False
+
+
+def poner_activa(out_dir: Path, activa: bool, *, por: str = "operador", avisar: bool = True) -> dict[str, Any]:
+    """Enciende o apaga la conciencia de un run. Apagada no revisa, ni avisa, ni corta, ni
+    pausa; el tiempo límite, el respaldo, Steer, Abortar y el comprobador siguen igual."""
+    out_dir = Path(out_dir)
+    antes = activa_en_run(out_dir)
+    d = host_dir(out_dir)
+    d.mkdir(parents=True, exist_ok=True)
+    datos = {"activa": bool(activa), "por": por, "ts": _iso(_now())}
+    escribir_atomico(d / SWITCH_NAME, json.dumps(datos, ensure_ascii=False) + "\n", modo=0o600)
+    if activa and not antes:
+        # Vuelve a contar desde ahora: lo que pasó con ella apagada no es un atasco
+        meta = load_meta(out_dir)
+        meta.update(stuck_streak=0, stale_n=0, fail_n=0, last_error="",
+                    progress=progress_counts(out_dir), next_ts=_now() + TIGHT_S)
+        save_meta(out_dir, meta)
+    if avisar and activa != antes:
+        _logc(out_dir, "conciencia activada por el operador: próxima revisión en 12 min" if activa
+              else "conciencia desactivada por el operador: sin revisiones ni cortes por atasco")
+    return datos
+
+
 def tick_conscience(out_dir: Path, *, now: float | None = None, llm: Any = None) -> dict[str, Any]:
     """Reloj + shot. llm es inyectable en tests (callable pack -> text)."""
     out_dir = Path(out_dir)
@@ -1705,7 +2014,7 @@ def tick_conscience(out_dir: Path, *, now: float | None = None, llm: Any = None)
     if note_refuse_turn(out_dir):
         result["action"] = "refuse"
         return result
-    if not enabled() or _busy(out_dir):
+    if not enabled() or not activa_en_run(out_dir) or _busy(out_dir):
         return result
     now = _now() if now is None else now
     if not due(out_dir, now):
@@ -1726,6 +2035,11 @@ def tick_conscience(out_dir: Path, *, now: float | None = None, llm: Any = None)
         return result
     raw = llm(pack) if callable(llm) else call_llm(pack, out_dir)
     result["ran"] = True
+    if not activa_en_run(out_dir):
+        # La apagaron mientras el juez revisaba: su veredicto no se aplica
+        _logc(out_dir, "conciencia: apagada durante la revisión; descarto el veredicto")
+        result["action"] = "off"
+        return result
     blocked = provider_blocked(raw or "")
     verdict = parse_verdict(raw or "")
     has_verdict = verdict_object(raw or "") is not None
@@ -1848,7 +2162,7 @@ def tick_conscience(out_dir: Path, *, now: float | None = None, llm: Any = None)
         what=str(verdict.get("what") or ""),
     )
     save_meta(out_dir, meta)
-    (out_dir / MD_NAME).write_text(operator_md(verdict, action), encoding="utf-8")
+    escribir(out_dir / MD_NAME, operator_md(verdict, action))
     emit_console(out_dir, verdict, action)
     if action == "ok":
         if verdict.get("routes") or verdict.get("why"):
@@ -1861,11 +2175,11 @@ def tick_conscience(out_dir: Path, *, now: float | None = None, llm: Any = None)
         return result
     write_conscience_steer(out_dir, cut_steer_text(verdict))
     if action == "pause":
-        (out_dir / PAUSE_NAME).write_text("pause\n", encoding="utf-8")
-        (out_dir / CUT_NAME).write_text("cut\n", encoding="utf-8")
+        escribir(out_dir / PAUSE_NAME, "pause\n")
+        escribir(out_dir / CUT_NAME, "cut\n")
         _logc(out_dir, f"conciencia: {verdict.get('kind')} ×{streak} → pausa")
     else:
-        (out_dir / CUT_NAME).write_text("cut\n", encoding="utf-8")
+        escribir(out_dir / CUT_NAME, "cut\n")
         _logc(out_dir, f"conciencia: {verdict.get('kind')} → corte + persist seco")
     result.update(action=action, verdict=verdict, streak=streak)
     return result

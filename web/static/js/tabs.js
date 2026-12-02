@@ -6,6 +6,7 @@ import { miniMarkdown, openModal } from "./modals.js";
 
 export function tabCommands(panel, runId) {
   let sig = "";
+  const abiertos = new Set();   // comandos desplegados: siguen así cuando llega uno nuevo
   let gen = 0;
   const load = (first) => {
     const my = ++gen;
@@ -40,8 +41,13 @@ export function tabCommands(panel, runId) {
         bodyInner.appendChild(el("span", { class: "lbl" }, "salida"));
         bodyInner.appendChild(el("span", { class: "muted" }, "Sin captura de salida (comando silencioso o aún en curso)."));
       }
-      const bodyRow = el("tr", { class: "hidden" }, el("td", { colspan: 4 }, bodyInner));
-      const row = el("tr", { class: "exp", onclick: () => bodyRow.classList.toggle("hidden") },
+      const clave = (c.ts || "") + "|" + (c.argv || "");
+      const bodyRow = el("tr", { class: abiertos.has(clave) ? "" : "hidden" }, el("td", { colspan: 4 }, bodyInner));
+      const row = el("tr", { class: "exp", "aria-expanded": abiertos.has(clave) ? "true" : "false", onclick: () => {
+        const ver = bodyRow.classList.toggle("hidden") === false;
+        if (ver) abiertos.add(clave); else abiertos.delete(clave);
+        row.setAttribute("aria-expanded", ver ? "true" : "false");
+      } },
         el("td", { class: "muted" }, fmtTs(c.ts)),
         el("td", { class: "wrapcell" }, c.argv || "", (c.count > 1) ? el("span", { class: "muted" }, ` ×${c.count}`) : null),
         el("td", {}, el("span", { class: "exitcode " + excls }, exit == null || exit === "" ? "—" : String(exit))),
@@ -78,7 +84,15 @@ export function tabChain(panel, run) {
     }
     panel.appendChild(list);
   };
-  const paint = () => draw((run.mission && run.mission.timeline) || []);
+  // Solo se repinta si cambió: si no, cada 4 s se perdía lo seleccionado
+  let firma = null;
+  const paint = () => {
+    const datos = (run.mission && run.mission.timeline) || [];
+    const f = JSON.stringify(datos);
+    if (f === firma) return;
+    firma = f;
+    draw(datos);
+  };
   const load = (first) => {
     if (run.mission) { paint(); return; }
     if (first) panel.appendChild(loadingBox());
@@ -180,7 +194,14 @@ export function tabIdentities(panel, run) {
       panel.appendChild(identityTable(enumed));
     }
   };
-  const paint = () => draw(((run.mission && run.mission.notebook) || {}).identities || []);
+  let firma = null;
+  const paint = () => {
+    const datos = ((run.mission && run.mission.notebook) || {}).identities || [];
+    const f = JSON.stringify(datos);
+    if (f === firma) return;
+    firma = f;
+    draw(datos);
+  };
   const load = (first) => {
     if (run.mission) { paint(); return; }
     if (first) panel.appendChild(loadingBox());
@@ -262,7 +283,14 @@ export function tabNotebook(panel, run) {
       panel.appendChild(hist);
     }
   };
-  const paint = () => draw((run.mission && run.mission.notebook) || {}, run.conscience);
+  let firma = null;
+  const paint = () => {
+    const nb = (run.mission && run.mission.notebook) || {};
+    const f = JSON.stringify([nb, run.conscience || null]);
+    if (f === firma) return;
+    firma = f;
+    draw(nb, run.conscience);
+  };
   const load = (first) => {
     if (run.mission) { paint(); return; }
     if (first) panel.appendChild(loadingBox());
@@ -354,6 +382,12 @@ export function tabNetwork(panel, runId, run) {
           el("div", { class: "oos-sub" }, dests),
         ),
       ));
+    }
+    // Consultas web sueltas a internet (descargas, versiones): se dicen, sin alarma
+    const web = net.filter((x) => x.internet);
+    if (web.length) {
+      const dests = [...new Set(web.map((x) => (x.host || x.dst_ip) + (x.dst_port ? ":" + x.dst_port : "")))].slice(0, 6).join(", ");
+      panel.appendChild(el("p", { class: "hint" }, `${web.length} consulta(s) a internet fuera de los targets (descargas, versiones): ${dests}`));
     }
     const graph = run && run.mission && run.mission.graph;
     const svg = drawNetGraph(graph);
@@ -665,7 +699,9 @@ export function pocBlock(f) {
   if (urls.length) {
     const ul = el("div", { class: "poc-urls" });
     for (const u of urls) {
-      ul.appendChild(el("a", { href: u, target: "_blank", rel: "noopener noreferrer" }, u));
+      // Las escribe el agente: solo http(s) es enlace (nada de javascript:, data:, file:…)
+      const web = /^https?:\/\//i.test(String(u).trim());
+      ul.appendChild(web ? el("a", { href: u, target: "_blank", rel: "noopener noreferrer" }, u) : el("code", {}, u));
     }
     box.appendChild(ul);
   }
@@ -804,7 +840,8 @@ export function conscienceReviews(c) {
 
 export function conscienceLabel(c, ended) {
   if (!c) return { val: "—", sub: "sin datos" };
-  if (c.enabled === false) return { val: "off", sub: "" };
+  if (c.enabled === false) return { val: "off", sub: "apagada en todo Aegis" };
+  if (c.activa === false && (!ended || !c.reviews)) return { val: "apagada", sub: "por el operador" };
   const next = ended ? "" : conscienceNext(c);
   const reviews = conscienceReviews(c);
   const join = (...parts) => parts.filter(Boolean).join("\n");
@@ -866,7 +903,7 @@ export function conscienceCard(c, brief, ended) {
   } else if (c && c.phase === "pending") {
     const retry = c.fail_n
       ? ("El juez falló" + (c.last_error ? " (" + c.last_error + ")" : "") + ". Reintento automático en unos minutos.")
-      : "La primera revisión es a los 20 minutos. El veredicto sale aquí y en la consola (gutter morado).";
+      : "La primera revisión es a los 20 minutos. El veredicto sale aquí y en la consola (marca cian a la izquierda).";
     card.appendChild(el("p", {}, retry));
   } else if (c && (c.phase === "overdue" || c.phase === "dead")) {
     const extra = c.last_error ? " Último error: " + c.last_error + "." : "";

@@ -224,8 +224,10 @@ def capture_from_console(console: str, *, uid: str = "", audit: str = "") -> dic
 
 
 def write_hold(out_dir: Path, hold: dict[str, Any]) -> Path:
+    from internal.escritura import escribir
+
     dest = hold_path(out_dir)
-    dest.write_text(json.dumps(hold, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
+    escribir(dest, json.dumps(hold, indent=2, ensure_ascii=False) + "\n")
     return dest
 
 

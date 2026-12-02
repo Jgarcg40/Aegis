@@ -2964,9 +2964,13 @@ def _timeline(events: list[dict]) -> list[dict]:
 
 def _surface(events: list[dict], findings: list[dict]) -> list[str]:
     seen: set[str] = set()
+    from internal.netscope import es_del_harness
+
     for e in events:
         if e.get("type") in {"net.conn", "net.out_of_scope"}:
             p = e.get("payload") or {}
+            if es_del_harness(p.get("proc")):
+                continue
             dest = _real_net_dest(p)
             if dest:
                 seen.add(dest)
@@ -3034,6 +3038,18 @@ def _real_net_dest(payload: dict) -> str:
     return f"{ip}:{port}" if port else ip
 
 
+def _targets_de(out_dir: Path | None) -> list[str]:
+    if out_dir is None:
+        return []
+    from internal.targets import target_str
+
+    try:
+        meta = json.loads((Path(out_dir) / "meta.json").read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return []
+    return [target_str(t) for t in (meta.get("targets") or []) if isinstance(t, dict)]
+
+
 def _limitations(mode: str, events: list[dict], out_dir: Path | None = None) -> list[str]:
     out: list[str] = []
     if mode != "full":
@@ -3041,15 +3057,24 @@ def _limitations(mode: str, events: list[dict], out_dir: Path | None = None) -> 
     out.append("La superficie listada es lo observado en este run, no un inventario de toda la red.")
     if out_dir is not None and (out_dir / "report.agent.md").is_file():
         out.append("El modelo escribió report.agent.md; este informe estructurado se genera a partir de findings.")
+    from internal.netscope import clasificar
+
+    alarma, internet = clasificar(
+        ((str(e.get("type") or ""), e.get("payload") or {}) for e in events if isinstance(e.get("payload"), dict)),
+        _targets_de(out_dir),
+    )
     oos = []
     for e in events:
-        if e.get("type") != "net.out_of_scope":
+        p = e.get("payload") or {}
+        if e.get("type") != "net.out_of_scope" or f"{p.get('dst_ip')}:{p.get('dst_port') or 0}" not in alarma:
             continue
-        dest = _real_net_dest(e.get("payload") or {})
+        dest = _real_net_dest(p)
         if dest and dest not in oos:
             oos.append(dest)
     if oos:
         out.append("Tráfico fuera de scope hacia: " + ", ".join(oos[:8]) + ".")
+    if internet:
+        out.append(f"Consultas a internet fuera de los targets (descargas, versiones): {len(internet)} destino(s).")
     if any(e.get("type") == "run.end" and (e.get("payload") or {}).get("reason") == "timeout" for e in events):
         out.append("El run terminó por timeout.")
     return out

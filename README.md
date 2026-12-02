@@ -4,13 +4,13 @@
 
 Aegis se ejecuta en un servidor propio y reúne en una interfaz web la configuración, el seguimiento y la documentación de una auditoría. Cada ejecución utiliza un agente dentro de un contenedor Docker efímero. En el host, una capa de supervisión denominada **conciencia** revisa su progreso y registra sus decisiones.
 
-El proyecto está en desarrollo. Se usan cuatro harnesses:  **Claude Code**,  **OpenCode**,  **Codex CLI** y  **Cursor Agent**. Funciona con modelos recientes del mercado, tales como **Opus 5**, **Grok 4.7** y **Kimi K3**.
+El proyecto está en desarrollo. Se usan cuatro harnesses:  **Claude Code**,  **OpenCode**,  **Codex CLI** y  **Cursor Agent**. Funciona con modelos recientes del mercado, tales como **Opus 5.5**, **Grok 4.7** y **DeepSeek V4.1 Flash**.
 
 > Destinado a investigación y auditorías en sistemas propios o expresamente autorizados. El alcance debe cubrir las actividades realizadas y respetar las condiciones de los laboratorios y proveedores utilizados. Los resultados requieren revisión humana.
 
 ![Consola de un run del laboratorio propio](docs/screenshots/operar-consola.png)
 
-*Operar, pestaña Consola, en una ejecución de laboratorio propio. La banda Misión resume tiempo, tokens, cuentas, hallazgos y conciencia. La consola muestra la escritura de fichas e informe en disco. Los contadores no constituyen por sí solos una evaluación de precisión o cobertura.*
+*Operar, pestaña Consola, en una ejecución de laboratorio propio. La banda Misión resume tiempo, tokens, cuentas, hipótesis, hallazgos, comandos, conciencia y severidad. La consola muestra al agente comprobando sus fichas antes de cerrar. Los contadores no constituyen por sí solos una evaluación de precisión o cobertura.*
 
 ![Archivos y evidencias de un run del laboratorio propio](docs/screenshots/hero.png)
 
@@ -43,7 +43,7 @@ El proyecto está en desarrollo. Se usan cuatro harnesses:  **Claude Code**,  **
 - **Título del run**, asignable al lanzar y cambiable después (Renombrar).
 - **Clonar un run** en Lanzar: copia target, modelo, modo, nota y contrato CTF al formulario; no inicia nada.
 - **Modelo de respaldo** opcional: entra si el principal se queda sin crédito o sesión, se cae o lo corta una salvaguarda; si no hay respaldo, el run se pausa. Un tope horario de sesión o un rate-limit del proveedor espera en el mismo run.
-- **Conciencia periódica**, con decisiones y avisos visibles para el operador.
+- **Conciencia periódica**, con decisiones y avisos visibles para el operador. Se puede apagar por run, al lanzar o con el run en marcha.
 - **Revisión documental al cierre** (hasta ocho minutos). La interfaz muestra **Finalizando**; una segunda cancelación (**Cortar ya**) interrumpe esa fase.
 - **Retomar** un run terminado reencola la misma configuración.
 - **Steer** en un run vivo: una frase al agente, con opción de forzar principal o respaldo.
@@ -59,7 +59,9 @@ La UI utiliza un backend Python y una aplicación web de una sola página. Un pr
 
 La conciencia combina reglas del orquestador con una revisión mediante un modelo de lenguaje para valorar el progreso registrado y detectar repeticiones o estancamientos. No decide el alcance ni sustituye al operador: observa el estado persistido y, si procede, corta el turno o pide una pausa.
 
-La revisión se realiza desde el host, en un contexto separado del agente ejecutor. Por defecto utiliza la integración y el modelo asociados al run. Un contexto separado no significa necesariamente un modelo distinto ni una evaluación independiente.
+La revisión se realiza fuera del contenedor del agente, en un contexto separado. Por defecto utiliza la integración y el modelo asociados al run (el de respaldo, si el run ya pasó a él). Un contexto separado no significa necesariamente un modelo distinto ni una evaluación independiente.
+
+El modelo que revisa (el **juez**, que también comprueba los hallazgos al cierre) corre en un contenedor desechable: sin capacidades, con el sistema de archivos en solo lectura, sin montar el directorio personal entero ni `~/.ssh`, y en la red `aegis-juez`, que solo sale a internet (sin LAN, VPN ni el propio host). El instalador crea esa red y su cortafuegos; sin ellos el juez no corre y la interfaz lo indica.
 
 La primera revisión está prevista a los **20 minutos**. Las siguientes se programan normalmente entre **12 y 20 minutos**, según el estado y el resultado anterior. Una ejecución más corta puede terminar sin revisiones, y la interfaz lo indica. Un corte produce un persist seco (el siguiente turno parte del estado en disco, no de la conversación cortada). La pausa llega tras **varios** atascos seguidos (el cuarto), no en el primero.
 
@@ -75,6 +77,8 @@ La primera revisión está prevista a los **20 minutos**. Las siguientes se prog
 Las decisiones aparecen en **Consola**, **Cuaderno**, **Estado** y en el indicador **Conciencia**. El historial permite comprobar cuándo intervino y qué motivo registró.
 
 La idea de la conciencia es que sea capaz de redirigir al agente principal cuando entra en bucle o se atasca y mantener al usuario informado de lo que está sucediendo.
+
+**Interruptor por run.** La conciencia está activa por defecto. Se apaga al lanzar (interruptor **Conciencia** en Lanzar, o `./aegis run --sin-conciencia`) o con el run en marcha (botón **Conciencia: activa / apagada** en Operar). Apagada, no hay revisiones, avisos ni cortes por atasco; el resto del run sigue igual. Al volver a activarla, la primera revisión llega a los 12 minutos. Si se apaga mientras el juez está revisando, ese veredicto se descarta. Retomar un run conserva su elección. `AEGIS_CONSCIENCE=0` la apaga para todos los runs, y entonces el interruptor queda bloqueado.
 
 ## Revisión documental al cierre
 
@@ -100,15 +104,17 @@ Un *harness* es el cliente que conecta el modelo con su entorno de trabajo. Aegi
 
 | Familia                        | Integración utilizada            | Estado                                          |
 | ------------------------------ | -------------------------------- | ----------------------------------------------- |
-| **Claude**                     | Claude Code y Cursor Agent       | Probado (Opus 4.8, Opus 5 y Sonnet 4.6).        |
-| **Grok**                       | OpenCode y Cursor Agent          | Probado (4.7, 4.6 y 4.3).                       |
+| **Claude**                     | Claude Code y Cursor Agent       | Probado (Opus 5.5, Opus 4.8, Sonnet 4.6 y Haiku 4.5). |
+| **Grok**                       | OpenCode y Cursor Agent          | Probado (4.7, 4.6 y 4.3); 4.7 como principal y como respaldo. |
+| **DeepSeek**                   | Cursor Agent                     | Probado (V4.1 Flash), como principal y como respaldo. |
+| **Composer**                   | Cursor Agent                     | Probado como respaldo (Composer 2.5).           |
 | **Kimi**                       | Cursor Agent                     | Probado (Kimi K3).                              |
-| **Chatgpt**                    | Codex                            | Probado.                                        |
+| **ChatGPT**                    | Codex CLI                        | Probado (ChatGPT 5.5).                          |
 | **Ollama**                     | Endpoint configurado (OpenCode)  | Probado (Qwen 3.8 27B).                         |
 | **vLLM**                       | Endpoint configurado (OpenCode)  | Implementado; no probado.                       |
 | **Otros modelos del catálogo** | Según el cliente correspondiente | No se ha validado igual.                        |
 
-En las pruebas se ha usado Claude Opus 4.8 y Opus 5, Sonnet 4.6, Grok 4.7, 4.6 y 4.3, Kimi K3, ChatGPT 5.5 y, mediante Ollama, Qwen 3.8 27B. Con Cursor Agent esas sesiones mantienen el hilo de trabajo con más continuidad: Opus 5 y Grok 4.7 pueden cortar algún turno por salvaguarda, y lo hacen menos a menudo que en otros clientes. El catálogo de la interfaz puede mostrar otros modelos (Sonnet 5, Fable 5, Haiku, modelos Codex o gateways). Esas entradas no garantizan disponibilidad ni compatibilidad con todas las combinaciones.
+En las pruebas se han usado Claude Opus 5.5, Opus 4.8, Sonnet 4.6 y Haiku 4.5, Grok 4.7, 4.6 y 4.3, DeepSeek V4.1 Flash, Composer 2.5, Kimi K3, ChatGPT 5.5 y, mediante Ollama, Qwen 3.8 27B. La combinación más usada en los últimos runs es Cursor Agent con DeepSeek V4.1 Flash o Grok 4.7 de principal y el otro de respaldo. Con Cursor Agent las sesiones mantienen el hilo de trabajo con más continuidad: Opus 5.5 y Grok 4.7 pueden cortar algún turno por salvaguarda, y lo hacen menos a menudo que en otros clientes. El catálogo de la interfaz puede mostrar otros modelos (otras versiones de Claude, modelos Codex o gateways). Esas entradas no garantizan disponibilidad ni compatibilidad con todas las combinaciones.
 
 **Solo con la suscripción.** Con Claude Code, Aegis usa únicamente la suscripción y nunca créditos de uso. Los modelos de Claude Code salen del catálogo de su propio binario (Refrescar catálogo en Modelos), sin lista fija: al actualizarse Claude Code aparecen los nuevos, también de familias nuevas. Claude Code, Cursor Agent y OpenCode se montan en el contenedor desde la máquina (OpenCode, si no está en la máquina, el de la imagen), así que basta con tenerlos al día en ella. **Mythos 5.2** (`claude-mythos-5-2`, desde Claude Code 2.1.322) se elige como los demás modelos, en Lanzar o con `./aegis run --harness claude --model claude-mythos-5-2 …`. Si un modelo no entra en el plan, Claude Code responde «… requires usage credits»: Aegis lo trata como falta de saldo (pasa al respaldo si lo hay; si no, pausa el run como «fuera de la suscripción») y pide en la consola elegir otro modelo. Si Claude Code empieza a tirar de créditos de uso al llenarse la cuota (`isUsingOverage`), Aegis lo trata como un tope de sesión y espera al reinicio. Para que no se gaste nada ni dentro del turno en curso, conviene tener desactivados los créditos de uso en claude.ai.
 
@@ -132,7 +138,7 @@ Un turno vacío (sin herramientas ni texto) no se trata como salvaguarda: Aegis 
 
 ### Límites de cuota, sesión y ritmo
 
-El orquestador lee los avisos del *harness* o de la API. Distingue un tope del **proveedor** de una negativa del modelo, de un corte de turno y de que el agente mencione un rate-limit del objetivo. La detección se basa en mensajes reconocibles; no cubre todas las redacciones de todos los proveedores. Se ha probado Claude, Grok, Kimi K3 y Cursor Agent.
+El orquestador lee los avisos del *harness* o de la API. Distingue un tope del **proveedor** de una negativa del modelo, de un corte de turno y de que el agente mencione un rate-limit del objetivo. La detección se basa en mensajes reconocibles; no cubre todas las redacciones de todos los proveedores. Se ha probado con Claude Code y Cursor Agent (Claude, Grok, DeepSeek y Kimi K3).
 
 
 | Situación | Qué hace Aegis |
@@ -162,7 +168,7 @@ No se ofrecen porcentajes de cuota por minuto ni una equivalencia fija entre dur
 
 Con Claude, Grok u otro proveedor remoto, el contenido que recibe el modelo se envía a ese proveedor. Puede incluir instrucciones, fragmentos de consola, hallazgos, archivos y datos del entorno auditado, según las herramientas y el contexto utilizados.
 
-Ollama y vLLM permiten configurar inferencia en infraestructura propia (**vLLM aun no probado**). Para un despliegue completamente local, todos los componentes que invoquen modelos —incluidos supervisión, revisión e informe— deben utilizar endpoints locales.
+Ollama y vLLM permiten configurar inferencia en infraestructura propia (**vLLM aún no probado**). Para un despliegue completamente local, todos los componentes que invoquen modelos —incluidos supervisión, revisión e informe— deben utilizar endpoints locales.
 
 
 | Información                                       | Tratamiento general                                                     |
@@ -199,7 +205,7 @@ Desde la raíz de una copia del repositorio o del paquete extraído:
 ./install.sh
 ```
 
-El instalador comprueba el host, instala dependencias, prepara el directorio de datos, configura el servicio de la UI y construye la imagen. OpenCode, Claude Code, Codex CLI y Cursor Agent en el host son opcionales: pregunta por cada uno (Enter = no; `-y` instala los cuatro). Si los instalas después con el instalador oficial, Aegis los detecta al refrescar Modelos; Lanzar solo lista los que hay. Algunas operaciones requieren privilegios administrativos y la construcción puede tardar. El build de la imagen fija el mirror `kali.download` (el redirector geográfico de Kali a veces apunta a un CDN caído) y deja OpenCode en una capa posterior: si ese paso falla, un `docker build` de nuevo reutiliza Kali y no empieza de cero. Los paquetes opcionales que no se instalen quedan en `/opt/aegis/MISSING.txt` dentro de la imagen; no impiden usarla.
+El instalador comprueba el host, instala dependencias, prepara el directorio de datos, configura el servicio de la UI y construye la imagen. OpenCode, Claude Code, Codex CLI y Cursor Agent en el host son opcionales: pregunta por cada uno (Enter = no; `-y` instala los cuatro). Si los instalas después con el instalador oficial, Aegis los detecta al refrescar Modelos; Lanzar solo lista los que hay. Algunas operaciones requieren privilegios administrativos (el instalador pide permiso antes de usar sudo) y la construcción puede tardar. Con sudo crea también la red del juez (`aegis-juez`) y el servicio `aegis-juez-firewall`, que aplica su cortafuegos en cada arranque; si se omite, se puede añadir después con `sudo bash contrib/juez-firewall.sh --instalar`. El build de la imagen fija el mirror `kali.download` (el redirector geográfico de Kali a veces apunta a un CDN caído) y deja OpenCode en una capa posterior: si ese paso falla, un `docker build` de nuevo reutiliza Kali y no empieza de cero. Los paquetes opcionales que no se instalen quedan en `/opt/aegis/MISSING.txt` dentro de la imagen; no impiden usarla.
 
 
 | Opción                      | Finalidad                                               |
@@ -210,7 +216,7 @@ El instalador comprueba el host, instala dependencias, prepara el directorio de 
 | `./install.sh -y`           | Instalar sin preguntas, incluidos los cuatro CLIs de host. |
 | `./install.sh --wipe`       | Parar la UI (incluido un proceso huérfano) y quitar la unidad systemd. |
 | `./install.sh --wipe-clis`  | Lo anterior y, además, OpenCode, Claude Code y Codex del host. |
-| `./uninstall.sh`            | Quitar Aegis por completo. Docker Engine y los CLI del host no se tocan. |
+| `./uninstall.sh`            | Quitar Aegis por completo, incluidos los runs de `data/`. Docker Engine y los CLI del host no se tocan. |
 
 
 El paquete (`--pack`) incluye código, el Dockerfile de la imagen de ejecución, el instalador, este README y capturas. No incluye la imagen Docker ya construida. Excluye `tests/`, `evals/`, `labs/`, `data/` (runs, logs, informes, evidencias), `.env`, `.git` y caches. No sustituye una revisión del contenido que se va a publicar.
@@ -223,13 +229,15 @@ La UI utiliza el puerto **8787**. En el mismo servidor se accede mediante `http:
 
 **La configuración predeterminada escucha en** `0.0.0.0` **y no exige un token de operador.** Está concebida para una red de confianza con acceso restringido; no debe exponerse directamente a Internet. Protege el acceso remoto en la infraestructura, por ejemplo mediante una VPN privada con controles de acceso.
 
-Existe un token de operador opcional mediante `AEGIS_WEB_TOKEN`. No constituye un sistema de usuarios, roles o aislamiento entre organizaciones. Acceder a la interfaz permite operar sobre los runs y consultar sus artefactos sensibles.
+Existe un token de operador opcional mediante `AEGIS_WEB_TOKEN`. Con él definido, la web pide el token en un cuadro la primera vez que la API lo exige y lo recuerda en ese navegador. No constituye un sistema de usuarios, roles o aislamiento entre organizaciones.
+
+La web sirve sus propias fuentes y scripts, sin recursos externos, con una política CSP en todas las respuestas. Acceder a la interfaz permite operar sobre los runs y consultar sus artefactos sensibles.
 
 El servicio puede mantenerse tras cerrar sesión y reiniciarse con el host cuando systemd y linger están configurados. Eso no garantiza la recuperación íntegra de un run interrumpido.
 
 ## Desinstalación
 
-`./uninstall.sh` para el servicio de la UI **antes** de borrar el árbol (si no, un Python huérfano puede seguir en el puerto 8787 con el directorio ya eliminado). Quita la unidad systemd, la imagen `aegis-runner`, restos en `/tmp/aegis-*`, las líneas de PATH que el instalador añadió a `~/.profile` y `~/.bashrc`, y el directorio del proyecto. No desinstala Docker Engine ni OpenCode, Claude Code, Codex o Cursor Agent.
+`./uninstall.sh` para el servicio de la UI **antes** de borrar el árbol (si no, un Python huérfano puede seguir en el puerto 8787 con el directorio ya eliminado). Quita la unidad systemd, los contenedores y la imagen `aegis-runner`, la red `aegis-juez` con su cortafuegos y su servicio (pide sudo solo para eso), restos en `/tmp/aegis-*`, las cachés `~/.aegis` y `~/.cache/aegis`, las líneas de PATH que el instalador añadió a `~/.profile` y `~/.bashrc`, y el directorio del proyecto **con `data/`** (runs, evidencias e informes): copia antes lo que quieras conservar. No desinstala Docker Engine ni OpenCode, Claude Code, Codex o Cursor Agent, ni sus sesiones.
 
 ```bash
 cd ~/aegis && ./uninstall.sh
@@ -268,14 +276,14 @@ sudo rm -rf /var/lib/docker /var/lib/containerd /etc/docker
 | Página        | Contenido                                                                                          |
 | ------------- | -------------------------------------------------------------------------------------------------- |
 | **Operar**    | Run vivo o el seleccionado: controles, banda de misión, pestañas e informes.                       |
-| **Lanzar**    | Alcance, título, modalidad, harness, modelo, respaldo, persistencia, CTF, SSH y anexos.            |
+| **Lanzar**    | Alcance, título, modalidad, harness, modelo, respaldo, persistencia, conciencia, CTF, SSH y anexos. |
 | **Historial** | Búsqueda, apertura, renombrado, clonación (vía Lanzar) y borrado.                                  |
 | **Modelos**   | Cuentas e integraciones disponibles.                                                               |
 
 
 ![Formulario de lanzamiento](docs/screenshots/lanzar.png)
 
-*Lanzar: clonar un run previo, target, título, modo y harness. Más abajo están timeout, nota, persistencia, contrato CTF, SSH y anexos. El botón es Lanzar / Encolar.*
+*Lanzar: clonar un run previo, target, título, modo, harness y modelo de respaldo. Más abajo están timeout, persistencia, conciencia, nota, anexos, contrato CTF y SSH. El botón es Lanzar / Encolar.*
 
 ### Alcance y modalidades
 
@@ -298,7 +306,7 @@ El control **No rendirse hasta el timeout** configura la persistencia del run. M
 
 ### Operar
 
-En un run vivo: **Pausar**, **Cancelar** (pasa a Finalizando) y **Steer**. En Finalizando, **Cortar ya**. En un run terminado: **Retomar**, **Borrar**, **Renombrar** e **Informe**. Un tope de sesión o de crédito se indica en el estado (p. ej. límite de sesión y hora de reanudación en Europa/Madrid).
+En un run vivo: **Pausar**, **Cancelar** (pasa a Finalizando), **Steer** y **Conciencia: activa / apagada**. En Finalizando, **Cortar ya**. En un run terminado: **Retomar**, **Borrar**, **Renombrar** e **Informe**. Un tope de sesión o de crédito se indica en el estado (p. ej. límite de sesión y hora de reanudación en Europa/Madrid).
 
 
 | Pestaña      | Información                                                                                  |
@@ -308,7 +316,7 @@ En un run vivo: **Pausar**, **Cancelar** (pasa a Finalizando) y **Steer**. En Fi
 | **Cuentas**  | Identidades y accesos documentados, con su contexto.                                         |
 | **Cuaderno** | Hipótesis, intentos y memoria de trabajo.                                                    |
 | **Comandos** | Comandos registrados y sus salidas.                                                          |
-| **Red**      | Destinos, servicios y relaciones observadas.                                                 |
+| **Red**      | Destinos, servicios y relaciones observadas; avisa de lo que sale del alcance.               |
 | **Archivos** | Anexos, estado, evidencias y entregables.                                                    |
 | **Findings** | Fichas con severidad, estado y referencias a evidencias. En CTF, las flags no se listan aquí. |
 | **Informe**  | Documento de cierre y exportaciones.                                                         |
@@ -319,7 +327,7 @@ El informe de cierre aparece cuando termina el run. Un panel aún vacío durante
 
 ![Inventario de red del mismo run](docs/screenshots/comandos.png)
 
-*Pestaña Red: destinos y puertos observados en una ejecución de laboratorio propio.*
+*Pestaña Red: mapa, destinos y puertos observados en una ejecución de laboratorio propio. Las consultas web sueltas a internet (descargas, versiones) se indican aparte, sin alarma; «fuera de scope» se reserva para lo que sale del alcance.*
 
 ### Historial y borrado múltiple
 
@@ -372,7 +380,7 @@ La CLI complementa la interfaz web. Entre sus operaciones de consulta están:
 ./aegis list
 ```
 
-También expone `rename`, `steer`, `abort` y `report`. La referencia de `--help` corresponde a la versión instalada.
+También expone `run` (con `--sin-conciencia`, `--backup-harness` y `--backup-model`, entre otras), `rename`, `steer`, `abort` y `report`. La referencia de `--help` corresponde a la versión instalada.
 
 ## Aislamiento y configuración
 
@@ -390,16 +398,18 @@ Los límites de CPU, RAM y procesos se configuran en [aegis.yaml](aegis.yaml). L
 
 La destrucción del contenedor retira el entorno de ejecución y conserva los archivos persistidos. El host y sus credenciales requieren protección propia.
 
+Lo que escribe el contenedor se trata como no fiable: el host lo lee y escribe sin seguir enlaces simbólicos, y guarda su propio estado de cada run (cachés, interruptor de la conciencia) en `data/host/<id>`, fuera del alcance del contenedor. El juez de la conciencia corre en otro contenedor aparte (ver [La conciencia](#la-conciencia)).
+
 ## Estado y límites actuales
 
-Se ha comprobado el funcionamiento de componentes y configuraciones concretas de Claude y Grok. No se certifica compatibilidad universal, ausencia de errores ni equivalencia de eficacia con otras herramientas de auditoría.
+Se ha comprobado el funcionamiento de componentes y configuraciones concretas de Claude, Grok y DeepSeek. No se certifica compatibilidad universal, ausencia de errores ni equivalencia de eficacia con otras herramientas de auditoría.
 
 - **Proven** y **suspected** son clasificaciones del sistema y requieren revisión. La presencia de un archivo no demuestra por sí sola que respalde la conclusión.
 - El cierre puede modificar las fichas antes de generar el informe. Si no queda ninguna ficha, puede sintetizarse un resumen a partir del estado persistido.
 - Títulos, severidades, identidades y narrativa deben revisarse antes de compartir el informe, incluso cuando los contadores coincidan.
 - Una pausa del operador, un tope de crédito sin respaldo o un cierre forzado pueden impedir completar la revisión documental. Una espera de sesión con hora de reset reanuda el mismo run; no es un cierre.
 - Las métricas de tiempo y cuota necesitan interpretarse con su configuración y fase de ejecución. La espera de un tope de sesión no suma al tiempo de trabajo mostrado.
-- Ollama, vLLM y las combinaciones que no se han probado siguen pendientes de validación.
+- vLLM, Ollama con modelos distintos de Qwen 3.8 27B y las combinaciones que no se han probado siguen pendientes de validación.
 
 ## Desarrollo y contribuciones
 

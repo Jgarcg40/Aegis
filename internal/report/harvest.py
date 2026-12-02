@@ -564,6 +564,9 @@ def close_and_report(
     quick=True («cortar ya»): solo disco. Sin harvest/prosa LLM — eso era el
     minuto extra del modal.
     """
+    from internal.escritura import quitar_enlaces_fuera
+
+    quitar_enlaces_fuera(out_dir)
     # Último ingest de consola/audit: el sidecar para antes y sin esto
     # timeout/abort pierden el tramo final. En «cortar ya» no: el modal no
     # puede esperar a releer console.log entero.

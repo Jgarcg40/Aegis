@@ -1,5 +1,6 @@
 #!/usr/bin/env bash
-# Quita Aegis de este host: UI, leftover, unidad, imagen runner y el árbol.
+# Quita Aegis de este host: UI, leftover, unidad, imagen runner, red y cortafuegos del juez,
+# cachés en el home y el árbol (con data/: runs e informes).
 # No toca Docker Engine ni los CLI: OpenCode, Claude Code, Codex, Cursor Agent.
 # Tampoco la sesión de Cursor (~/.config/cursor): es el login, como ~/.claude o ~/.codex.
 set -u
@@ -88,7 +89,15 @@ fi
 strip_path_snippet "${HOME}/.profile"
 strip_path_snippet "${HOME}/.bashrc"
 rm_runner
+# Red y cortafuegos del juez (lo único de Aegis instalado con sudo)
+if [[ -f /etc/systemd/system/aegis-juez-firewall.service || -f /usr/local/sbin/aegis-juez-firewall.sh ]]; then
+  printf 'Quitando la red y el cortafuegos del juez (pide sudo)\n'
+  sudo bash "${ROOT}/contrib/juez-firewall.sh" --quitar \
+    || printf '  No se pudo: sudo bash /usr/local/sbin/aegis-juez-firewall.sh --quitar\n'
+fi
 rm -rf /tmp/aegis-* /tmp/aegis-cm-*
+# Cachés de Aegis en el home: catálogo de Cursor, HOME de los agent de Cursor, sesiones del juez
+rm -rf "${HOME}/.aegis" "${HOME}/.cache/aegis"
 rm -f /tmp/aegis-ssh-ask /tmp/aegis-pip.log /tmp/aegis-npm-codex.log
 cd /
 if [[ -n "$ROOT" && "$ROOT" != "/" && -d "$ROOT" ]]; then

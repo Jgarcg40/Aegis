@@ -1,10 +1,12 @@
 from __future__ import annotations
 
+import gzip
 import hashlib
 import hmac
 import json
 import mimetypes
 import re
+import threading
 import time
 import traceback
 from http.server import BaseHTTPRequestHandler
@@ -15,13 +17,99 @@ from internal.auth import run_host_logout
 from internal.config import Config
 from internal.inbox import InboxError, MAX_FILE
 from web.authflow import LoginManager
+from web.cachedisco import Cache
 from web.login_urls import extract_login_urls
 from web.catalog import auth_status as catalog_auth, catalog, invalidate_catalog, note_activated
-from web.service import RunManager, _public_queue_item
+from web.service import SECRET_NAMES, RunManager, _public_queue_item
 
 STATIC_DIR = Path(__file__).resolve().parent / "static"
 _DOCTOR_TTL = 20.0
+# style 'unsafe-inline': la interfaz pone algún style="" en línea; scripts, solo los propios
+CSP = ("default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; "
+       "font-src 'self'; connect-src 'self'; object-src 'none'; base-uri 'none'; form-action 'self'; "
+       "frame-ancestors 'none'")
 _doctor_cache: dict = {"ts": 0.0, "payload": None}
+_CACHE_CONSOLA = Cache("cache-consola.json", maximo=8)
+
+
+def consola_compacta(run_id: str, root: Path, path: Path, cerrado: bool) -> tuple[bytes, int, str]:
+    """Consola resumida para la UI. De un run cerrado sale de la caché mientras console.log no
+    cambie (resumir 26 MB tarda segundos)."""
+    from internal.conscience import host_dir
+    from web.cachedisco import firma_fichero
+    from web.consoleview import compact_console
+
+    firma = firma_fichero(path)
+    host = host_dir(root)
+    if cerrado and firma:
+        hit = _CACHE_CONSOLA.leer(run_id, firma, host)
+        if isinstance(hit, dict):
+            return hit.get("texto", "").encode("utf-8"), int(hit.get("bytes") or 0), firma
+    data, full = compact_console(path)
+    if cerrado and firma:
+        _CACHE_CONSOLA.guardar(run_id, firma, host, {"texto": data.decode("utf-8", errors="replace"), "bytes": full})
+    return data, full, firma
+
+
+_CALENTADOS: dict[str, str] = {}
+
+
+def calentar_runs_cerrados(manager, n: int | None = None) -> None:
+    """Deja en caché el detalle y la consola de los runs cerrados, del más nuevo al más viejo
+    (la primera vez cuesta segundos en los largos, y la caché se rehace al cambiar el código).
+    Se repite cada minuto: solo rehace los que cambiaron o acaban de cerrar."""
+    from internal.conscience import host_dir
+    from web.cachedisco import firma_run
+
+    try:
+        runs = [r for r in manager.list_runs() if r.get("status") == "ended"][:n]
+    except Exception:  # noqa: BLE001
+        return
+    for r in runs:
+        rid = str(r.get("run_id") or "")
+        try:
+            root = manager.run_root(rid)
+            firma = firma_run(root, host_dir(root))
+            if _CALENTADOS.get(rid) == firma:
+                continue
+            manager.run_detail(rid)
+            if (root / "console.log").is_file():
+                consola_compacta(rid, root, root / "console.log", True)
+            _CALENTADOS[rid] = firma_run(root, host_dir(root))
+        except Exception:  # noqa: BLE001
+            continue
+_doctor_lock = threading.Lock()
+
+
+def _calcular_doctor(ctx) -> dict:
+    from internal.sandbox import image_exists, require_docker
+    from internal.auth import opencode_bin, load_auth, summarize_providers, host_auth_path
+
+    docker_ok = True
+    docker_msg = ""
+    try:
+        require_docker()
+    except SystemExit as exc:
+        docker_ok = False
+        docker_msg = str(exc)
+    auth = load_auth()
+    payload = {
+        "image": ctx.cfg.image,
+        "image_ok": image_exists(ctx.cfg.image),
+        "docker_ok": docker_ok,
+        "docker_msg": docker_msg,
+        "network_mode": ctx.cfg.network_mode,
+        "opencode": str(opencode_bin() or ""),
+        "auth_file": str(host_auth_path()),
+        "oauth": summarize_providers(auth),
+        "codex": __import__("internal.codex", fromlist=["auth_status"]).auth_status(),
+        "claude": __import__("internal.claude", fromlist=["auth_status"]).auth_status(),
+        "cursor": __import__("internal.cursorcli", fromlist=["auth_status"]).auth_status(),
+        "conciencia_global": __import__("internal.conscience", fromlist=["enabled"]).enabled(),
+    }
+    _doctor_cache["ts"] = time.time()
+    _doctor_cache["payload"] = payload
+    return payload
 _MAX_BODY = 4 * 1024 * 1024
 # run_id canónico. El enrutado ([^/]+) acepta `..`; esto bloquea path traversal.
 _RUN_ID_RE = re.compile(r"^[0-9]{8}-[0-9]{6}-[a-f0-9]{6}$")
@@ -55,7 +143,12 @@ _static_ver: dict = {"key": None, "ver": ""}
 
 
 def static_version(root: Path = STATIC_DIR) -> str:
-    """Hash de todo static/: cambia cualquier fichero → cambian todas las URL."""
+    """Hash de todo static/: cambia cualquier fichero → cambian todas las URL. El árbol se mira
+    como mucho cada 2 s (antes, en cada petición de HTML o JS)."""
+    ahora = time.monotonic()
+    if _static_ver["key"] is not None and ahora - _static_ver.get("visto", 0.0) < 2.0:
+        return _static_ver["ver"]
+    _static_ver["visto"] = ahora
     files = sorted(p for p in root.rglob("*") if p.is_file())
     key = tuple((p.as_posix(), p.stat().st_mtime_ns, p.stat().st_size) for p in files)
     if key != _static_ver["key"]:
@@ -65,6 +158,15 @@ def static_version(root: Path = STATIC_DIR) -> str:
             h.update(p.read_bytes())
         _static_ver.update(key=key, ver=h.hexdigest()[:12])
     return _static_ver["ver"]
+
+
+# Se comprime lo que es texto y pasa de 1 KB (/api/runs pesaba 173 KB y se pedía cada 5 s)
+_GZIP_MIN = 1024
+_GZIP_TIPOS = ("application/json", "text/", "application/javascript", "image/svg+xml")
+
+
+def comprimible(ctype: str, size: int) -> bool:
+    return size >= _GZIP_MIN and any(ctype.startswith(t) for t in _GZIP_TIPOS)
 
 
 def with_asset_versions(text: str, ver: str) -> str:
@@ -104,6 +206,20 @@ def make_handler(ctx: Ctx):
         def log_message(self, fmt, *args):  # silenciar acceso ruidoso
             pass
 
+        def end_headers(self):
+            # En todas las respuestas: nada de fuera (las fuentes ya son propias), no se deja meter
+            # en un iframe ajeno y no se filtra la URL al abrir enlaces. Las evidencias llevan
+            # la suya, más estricta (la conexión se reutiliza: la marca vale para una respuesta)
+            if not getattr(self, "_csp_propia", False):
+                self.send_header("Content-Security-Policy", CSP)
+            self._csp_propia = False
+            if self.close_connection:
+                self.send_header("Connection", "close")
+            self.send_header("X-Frame-Options", "DENY")
+            self.send_header("Referrer-Policy", "no-referrer")
+            self.send_header("X-Content-Type-Options", "nosniff")
+            super().end_headers()
+
         def _run_id_ok(self, path: str) -> bool:
             """False solo si la ruta es /api/runs/<id> con id fuera del formato canónico."""
             m = re.match(r"^/api/runs/([^/]+)", path)
@@ -120,18 +236,53 @@ def make_handler(ctx: Ctx):
                 supplied = (q.get("token") or [""])[0]
             return hmac.compare_digest(supplied, ctx.token)
 
-        def _json(self, obj, status=200):
-            body = json.dumps(obj, ensure_ascii=False).encode("utf-8")
-            self.send_response(status)
-            self.send_header("Content-Type", "application/json; charset=utf-8")
+        def _acepta_gzip(self) -> bool:
+            return "gzip" in (self.headers.get("Accept-Encoding") or "").lower()
+
+        def _enviar(self, status: int, ctype: str, body: bytes, cache: str, etag: str | None = None,
+                    extra: dict[str, str] | None = None):
+            """Respuesta con ETag (304 si el navegador ya la tiene) y gzip si se puede."""
+            if etag and status == 200 and etag in (self.headers.get("If-None-Match") or ""):
+                self.send_response(304)
+                self.send_header("ETag", etag)
+                self.send_header("Cache-Control", cache)
+                self.send_header("Vary", "Accept-Encoding")
+                for k, v in (extra or {}).items():
+                    self.send_header(k, v)
+                self.end_headers()
+                return
+            if comprimible(ctype, len(body)) and self._acepta_gzip():
+                body = gzip.compress(body, compresslevel=6)
+                self.send_response(status)
+                self.send_header("Content-Encoding", "gzip")
+            else:
+                self.send_response(status)
+            self.send_header("Content-Type", ctype)
             self.send_header("Content-Length", str(len(body)))
-            self.send_header("Cache-Control", "no-store")
+            self.send_header("Cache-Control", cache)
+            self.send_header("Vary", "Accept-Encoding")
+            if etag:
+                self.send_header("ETag", etag)
+            for k, v in (extra or {}).items():
+                self.send_header(k, v)
             self.end_headers()
             if getattr(self, "_head_only", False):
                 return
             self.wfile.write(body)
 
+        def _json(self, obj, status=200):
+            body = json.dumps(obj, ensure_ascii=False).encode("utf-8")
+            # GET con éxito: ETag y no-cache, así el sondeo de /api/runs recibe un 304 vacío si no cambió
+            if self.command in ("GET", "HEAD") and status == 200:
+                etag = '"' + hashlib.sha1(body).hexdigest()[:20] + '"'
+                return self._enviar(status, "application/json; charset=utf-8", body, "private, no-cache", etag)
+            return self._enviar(status, "application/json; charset=utf-8", body, "no-store")
+
         def _err(self, msg, status=400):
+            # Un error puede salir antes de leer el cuerpo: si quedaba sin leer, la conexión se
+            # cierra (si no, ese cuerpo se tomaría por la petición siguiente)
+            if int(self.headers.get("Content-Length") or 0) > 0 and not getattr(self, "_cuerpo_leido", False):
+                self.close_connection = True
             self._json({"error": msg}, status)
 
         def _body(self) -> dict:
@@ -141,6 +292,7 @@ def make_handler(ctx: Ctx):
             if length > _MAX_BODY:
                 raise ValueError("cuerpo demasiado grande")
             raw = self.rfile.read(length)
+            self._cuerpo_leido = True
             try:
                 data = json.loads(raw.decode("utf-8"))
                 return data if isinstance(data, dict) else {}
@@ -216,14 +368,34 @@ def make_handler(ctx: Ctx):
             finally:
                 self._head_only = False
 
+        def _mismo_sitio(self) -> bool:
+            """Una orden solo vale si viene de la propia web (o de fuera de un navegador). Sin
+            esto, cualquier página abierta en el navegador podría lanzar runs o mandar Steer."""
+            sitio = (self.headers.get("Sec-Fetch-Site") or "").strip().lower()
+            if sitio:
+                return sitio in ("same-origin", "none")
+            origen = (self.headers.get("Origin") or "").strip()
+            if not origen:
+                return True   # curl, la CLI: no es un navegador
+            if origen == "null":
+                return False
+            propio = {(self.headers.get(h) or "").strip().lower() for h in ("Host", "X-Forwarded-Host")} - {""}
+            return urlparse(origen).netloc.lower() in propio
+
+        def _orden(self, fn):
+            self._cuerpo_leido = False   # la conexión se reutiliza: la marca es de esta petición
+            if not self._mismo_sitio():
+                return self._err("petición desde otra web", 403)
+            return self._guard(fn)
+
         def do_POST(self):
-            self._guard(self._route_post)
+            self._orden(self._route_post)
 
         def do_DELETE(self):
-            self._guard(self._route_delete)
+            self._orden(self._route_delete)
 
         def do_PATCH(self):
-            self._guard(self._route_patch)
+            self._orden(self._route_patch)
 
         def _route_get(self):
             path = urlparse(self.path).path
@@ -370,6 +542,17 @@ def make_handler(ctx: Ctx):
                     out.setdefault("ok", True)
                     return self._json(out)
                 return self._json({"ok": True})
+            m = re.match(r"^/api/runs/([^/]+)/conscience$", path)
+            if m:
+                activa = self._body().get("activa")
+                if not isinstance(activa, bool):
+                    return self._err("activa tiene que ser true o false")
+                try:
+                    return self._json({"ok": True, **ctx.manager.set_conscience(unquote(m.group(1)), activa)})
+                except FileNotFoundError:
+                    return self._err("run no encontrado", 404)
+                except ValueError as exc:
+                    return self._err(str(exc), 409)
             m = re.match(r"^/api/runs/([^/]+)/pause$", path)
             if m:
                 try:
@@ -510,41 +693,22 @@ def make_handler(ctx: Ctx):
             return self._err("ruta no encontrada", 404)
 
         def _doctor(self):
+            """Estado del host para la barra lateral. Con un resultado ya hecho se contesta al
+            momento y, si caducó, se recalcula por detrás: hacerlo tarda ~1 s y frenaba el arranque."""
             q = parse_qs(urlparse(self.path).query)
             refresh = (q.get("refresh") or ["0"])[0] in ("1", "true")
-            now = time.time()
             cached = _doctor_cache.get("payload")
-            if not refresh and cached is not None and now - float(_doctor_cache.get("ts") or 0) < _DOCTOR_TTL:
+            if not refresh and cached is not None:
+                caducado = time.time() - float(_doctor_cache.get("ts") or 0) >= _DOCTOR_TTL
+                if caducado and _doctor_lock.acquire(blocking=False):
+                    def renovar():
+                        try:
+                            _calcular_doctor(ctx)
+                        finally:
+                            _doctor_lock.release()
+                    threading.Thread(target=renovar, name="aegis-doctor", daemon=True).start()
                 return self._json(cached)
-
-            from internal.sandbox import image_exists, require_docker
-            from internal.auth import opencode_bin, load_auth, summarize_providers, host_auth_path
-
-            docker_ok = True
-            docker_msg = ""
-            try:
-                require_docker()
-            except SystemExit as exc:
-                docker_ok = False
-                docker_msg = str(exc)
-            auth = load_auth()
-
-            payload = {
-                "image": ctx.cfg.image,
-                "image_ok": image_exists(ctx.cfg.image),
-                "docker_ok": docker_ok,
-                "docker_msg": docker_msg,
-                "network_mode": ctx.cfg.network_mode,
-                "opencode": str(opencode_bin() or ""),
-                "auth_file": str(host_auth_path()),
-                "oauth": summarize_providers(auth),
-                "codex": __import__("internal.codex", fromlist=["auth_status"]).auth_status(),
-                "claude": __import__("internal.claude", fromlist=["auth_status"]).auth_status(),
-                "cursor": __import__("internal.cursorcli", fromlist=["auth_status"]).auth_status(),
-            }
-            _doctor_cache["ts"] = now
-            _doctor_cache["payload"] = payload
-            return self._json(payload)
+            return self._json(_calcular_doctor(ctx))
 
         def _create_run(self):
             body = self._body()
@@ -586,20 +750,20 @@ def make_handler(ctx: Ctx):
             if not sess:
                 return self._err("sesión no encontrada", 404)
             self._sse_open()
-            last = 0
+            last = 0   # bytes ya enviados (no el largo del búfer, que se queda en 256 KB)
             last_urls: list[str] = []
             idle = 0
             while True:
                 sess.read_into_buffer()
-                snap = sess.snapshot()
-                if len(snap) > last:
+                nuevo, total = sess.desde(last)
+                if total > last:
                     # un data: JSON; si parte \\r en líneas, rompe la TUI
-                    payload = json.dumps(snap[last:], ensure_ascii=False)
+                    payload = json.dumps(nuevo, ensure_ascii=False)
                     if not self._sse(payload, event="out"):
                         break
-                    last = len(snap)
+                    last = total
                     idle = 0
-                    urls = extract_login_urls(snap)
+                    urls = extract_login_urls(sess.snapshot())
                     if urls and urls != last_urls:
                         last_urls = urls
                         if not self._sse(json.dumps(urls, ensure_ascii=False), event="urls"):
@@ -620,22 +784,17 @@ def make_handler(ctx: Ctx):
             path = contained_file(root, name)
             q = parse_qs(urlparse(self.path).query)
             full = 0
+            etag = None
             if name == "console.log" and path is not None and (q.get("plain") or ["0"])[0] in ("1", "true"):
-                from web.consoleview import compact_console
-
-                data, full = compact_console(path)
+                data, full, firma = consola_compacta(run_id, root, path, self._run_ended(run_id))
+                # La firma es la de console.log: si no creció, el navegador recibe un 304
+                etag = '"' + hashlib.sha1(firma.encode()).hexdigest()[:20] + '"' if firma else None
             else:
                 data = read_contained_bytes(root, name) or b""
                 full = len(data)
             if (q.get("plain") or ["0"])[0] in ("1", "true"):
-                self.send_response(200)
-                self.send_header("Content-Type", "text/plain; charset=utf-8")
-                self.send_header("Content-Length", str(len(data)))
-                self.send_header("X-Aegis-Bytes", str(full))
-                self.send_header("Cache-Control", "no-store")
-                self.end_headers()
-                self.wfile.write(data)
-                return
+                return self._enviar(200, "text/plain; charset=utf-8", data, "private, no-cache", etag,
+                                    {"X-Aegis-Bytes": str(full)})
             text = data.decode("utf-8", errors="replace")
             return self._json({"text": text, "bytes": len(data)})
 
@@ -728,8 +887,7 @@ def make_handler(ctx: Ctx):
                     alt = None
             if not path_inside(base, target) or not target.is_file():
                 return self._err("archivo no encontrado", 404)
-            # .serve = password del server OpenCode
-            if target.name in {".serve"} or target.name.endswith(".serve"):
+            if target.name in SECRET_NAMES or target.name.endswith(".serve"):
                 return self._err("archivo protegido", 403)
             q = parse_qs(urlparse(self.path).query)
             download = (q.get("download") or ["0"])[0] in ("1", "true")
@@ -740,7 +898,9 @@ def make_handler(ctx: Ctx):
                 return self._err("archivo no encontrado", 404)
             self.send_response(200)
             self.send_header("Content-Type", ctype)
-            self.send_header("X-Content-Type-Options", "nosniff")
+            self.send_header("Content-Security-Policy", "default-src 'none'; style-src 'unsafe-inline'; img-src data:; sandbox")
+            self._csp_propia = True
+            self.send_header("Cache-Control", "no-store")
             self.send_header("Content-Length", str(size))
             if download:
                 self.send_header("Content-Disposition", content_disposition_attachment(target.name))
@@ -801,22 +961,13 @@ def make_handler(ctx: Ctx):
             data = target.read_bytes()
             if target.suffix in (".html", ".js"):
                 data = with_asset_versions(data.decode("utf-8"), static_version(root)).encode("utf-8")
-            # no-cache + ETag: el navegador pregunta siempre y casi siempre recibe un 304.
+            # Con ?v= la URL cambia cuando cambia el fichero: se guarda un año sin preguntar.
+            # Sin él (index.html, favicon), no-cache + ETag: casi siempre un 304.
             etag = '"' + hashlib.sha1(data).hexdigest()[:16] + '"'
-            if etag in (self.headers.get("If-None-Match") or ""):
-                self.send_response(304)
-                self.send_header("ETag", etag)
-                self.send_header("Cache-Control", "no-cache")
-                self.end_headers()
-                return
-            self.send_response(200)
-            self.send_header("Content-Type", ctype)
-            self.send_header("Content-Length", str(len(data)))
-            self.send_header("Cache-Control", "no-cache")
-            self.send_header("ETag", etag)
-            self.end_headers()
-            if getattr(self, "_head_only", False):
-                return
-            self.wfile.write(data)
+            versionado = "v=" in urlparse(self.path).query and target.suffix in (".js", ".css")
+            cache = "public, max-age=31536000, immutable" if versionado else "no-cache"
+            if ctype.startswith("text/") or ctype == "application/javascript":
+                ctype += "; charset=utf-8"
+            return self._enviar(200, ctype, data, cache, etag)
 
     return Handler

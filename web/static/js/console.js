@@ -1,4 +1,4 @@
-import { $, api, authHeaders, el, evtSource, fmtTs, state } from "./lib.js";
+import { $, api, authHeaders, el, evtSource, fmtTs, pedir, state } from "./lib.js";
 
 export const CONSOLE_GUTTER = { "c-agent": "agente", "c-conscience": "conciencia", "c-guard": "guarda", "c-sys": "sys", "c-find": "hallazgo", "c-err": "err", "c-cmd": "cmd", "c-out": "out" };
 
@@ -326,6 +326,28 @@ export function dedupeConscience(items) {
   return out;
 }
 
+// La consola se pide a la vez que el detalle del run (antes iba detrás y la caja salía negra)
+export function precargarConsola(runId) {
+  // Dos render seguidos del mismo run comparten la misma petición
+  if (state.consolaPre && state.consolaPre.runId === runId) return state.consolaPre.p;
+  const p = pedir(`/api/runs/${runId}/console?snapshot=1&plain=1`, { headers: authHeaders() })
+    .then(async (r) => ({ ok: r.ok, raw: r.ok ? await r.text() : "", bytes: r.headers.get("X-Aegis-Bytes") }))
+    .catch(() => null);
+  state.consolaPre = { runId, p };
+  return p;
+}
+
+async function snapshotConsola(runId, signal) {
+  const pre = state.consolaPre;
+  if (pre && pre.runId === runId) {
+    state.consolaPre = null;
+    const hit = await pre.p;
+    if (hit) return hit;
+  }
+  const r = await pedir(`/api/runs/${runId}/console?snapshot=1&plain=1`, { headers: authHeaders(), signal });
+  return { ok: r.ok, raw: r.ok ? await r.text() : "", bytes: r.headers.get("X-Aegis-Bytes") };
+}
+
 export function tabConsole(panel, runId, isLive) {
   const cache = (state.consoleCache = state.consoleCache || {});
   const buf = cache[runId] || (cache[runId] = { items: [], bytes: 0, ver: 0 });
@@ -460,16 +482,20 @@ export function tabConsole(panel, runId, isLive) {
   const ac = new AbortController();
   (async () => {
     if (!buf.items.length) {
+      push("c-sys", "cargando consola\u2026", "");
+      buf.items[buf.items.length - 1]._carga = true;
+      const quitarAviso = () => { buf.items = buf.items.filter((x) => !x._carga); };
       try {
-        const r = await fetch(`/api/runs/${runId}/console?snapshot=1&plain=1`, { headers: authHeaders(), signal: ac.signal });
+        const r = await snapshotConsola(runId, ac.signal);
         if (!alive) return;
-        const raw = r.ok ? await r.text() : "";
-        if (!alive) return;
-        buf.bytes = Number(r.headers.get("X-Aegis-Bytes") || utf8len(raw)) || utf8len(raw);
+        const raw = r.raw || "";
+        quitarAviso();
+        buf.bytes = Number(r.bytes || utf8len(raw)) || utf8len(raw);
         if (raw.trim()) { emit(raw, false, true); relayout(); }
         else push("c-sys", isLive ? "esperando salida del agente\u2026" : "este run no dejó consola", "");
       } catch {
         if (!alive) return;
+        quitarAviso();
         if (!buf.items.length) push("c-sys", isLive ? "esperando salida del agente\u2026" : "este run no dejó consola", "");
       }
     }
@@ -493,6 +519,7 @@ export function tabConsole(panel, runId, isLive) {
   return () => {
     alive = false;
     buf.watching = false;
+    buf.items = buf.items.filter((x) => !x._carga);   // si no, la próxima vez no se pediría
     try { ac.abort(); } catch {}
     if (state.es.console) { try { state.es.console.close(); } catch {} delete state.es.console; }
   };

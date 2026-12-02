@@ -90,7 +90,7 @@ no abre logins.
 
 Sudo: pregunta en la terminal y luego la contraseña UNA vez, solo
 si hace falta: Docker Engine, grupo docker, linger (UI al reiniciar),
-curl / Python 3.12.
+red aislada del juez, curl / Python 3.12.
 systemctl --user de la UI no usa sudo.
 
 Bind de la UI (también en la unidad systemd):
@@ -167,7 +167,7 @@ need_root() {
     printf '\n  %sPermiso de administrador%s\n' "$CB$CA" "$C0"
     printf '  Voy a usar sudo para:\n'
     printf '    · %s\n' "$what"
-    printf '    · si faltan: Docker Engine, grupo docker, linger, curl / Python 3.12\n'
+    printf '    · si faltan: Docker Engine, grupo docker, linger, red del juez, curl / Python 3.12\n'
     if ! ask_permission "¿Me das permiso para usar sudo?"; then
       SUDO_DENIED=1
       fail "sin tu permiso no toco el sistema"
@@ -1070,6 +1070,37 @@ install_web() {
   fi
 }
 
+# Red del juez (conciencia y comprobador): solo internet, sin LAN ni host. Sin ella el juez no
+# corre: la red bridge normal llega a la LAN.
+install_judge_net() {
+  local src="$ROOT/contrib/juez-firewall.sh"
+  step "7b" "Red del juez"
+  if have systemctl && systemctl is-enabled aegis-juez-firewall.service >/dev/null 2>&1 \
+    && cmp -s "$src" /usr/local/sbin/aegis-juez-firewall.sh \
+    && as_docker network inspect aegis-juez >/dev/null 2>&1; then
+    ok "red del juez aislada (aegis-juez)"
+    return 0
+  fi
+  if (( DO_CHECK )); then
+    warn "falta la red aislada del juez (aegis-juez)"
+    MISSING+=("red del juez: sudo bash contrib/juez-firewall.sh --instalar")
+    return 0
+  fi
+  if ! have iptables; then
+    warn "sin iptables no se aísla la red del juez"
+    MISSING+=("iptables y luego: sudo bash contrib/juez-firewall.sh --instalar")
+    return 0
+  fi
+  if need_root "red y cortafuegos del juez (solo internet, sin LAN ni host)" \
+    && sudo_do bash "$src" --instalar >/dev/null; then
+    ok "red del juez aislada (aegis-juez, servicio aegis-juez-firewall)"
+  else
+    warn "sin la red aegis-juez el juez no corre (conciencia y comprobación de hallazgos)"
+    note "sudo bash contrib/juez-firewall.sh --instalar"
+    MISSING+=("red del juez: sudo bash contrib/juez-firewall.sh --instalar")
+  fi
+}
+
 build_image() {
   step "8/8" "Imagen sandbox $IMAGE"
   if (( SKIP_IMAGE )); then
@@ -1246,6 +1277,7 @@ if (( ! DO_CHECK )); then
   fi
 fi
 install_web || true
+install_judge_net || true
 build_image || true
 
 if (( ! DO_CHECK )); then

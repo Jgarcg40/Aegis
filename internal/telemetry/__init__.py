@@ -12,6 +12,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Callable
 
+from internal.escritura import escribir
 from internal.hostloop import tick
 from internal.sandbox import Sandbox, container_resources, exec_out, logs_follow, running
 from internal.targets import Target, ip_in_scope
@@ -286,9 +287,7 @@ class EventLog:
         rec = {"ts": now_ts(), "run_id": run_id, "type": typ, "payload": payload}
         line = json.dumps(rec, ensure_ascii=False) + "\n"
         with self._lock:
-            with self.path.open("a", encoding="utf-8") as fh:
-                fh.write(line)
-                fh.flush()
+            escribir(self.path, line, anadir=True)
 
 
 class Stats:
@@ -438,8 +437,7 @@ class Sidecar:
                 if proc.poll() is not None:
                     rest = proc.stdout.read()
                     if rest:
-                        with self.console.open("a", encoding="utf-8") as fh:
-                            fh.write(rest)
+                        escribir(self.console, rest, anadir=True)
                     break
                 ready, _, _ = select.select([proc.stdout], [], [], 0.5)
                 if not ready:
@@ -447,8 +445,7 @@ class Sidecar:
                 line = proc.stdout.readline()
                 if not line:
                     continue
-                with self.console.open("a", encoding="utf-8") as fh:
-                    fh.write(line)
+                escribir(self.console, line, anadir=True)
         finally:
             if proc.poll() is None:
                 proc.terminate()
@@ -675,7 +672,7 @@ class Sidecar:
             normalized = normalize_finding(data, findings_dir, self.mode, self.out_dir)
             if normalized != data:
                 try:
-                    path.write_text(json.dumps(normalized, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
+                    escribir(path, json.dumps(normalized, indent=2, ensure_ascii=False) + "\n")
                 except OSError:
                     pass
             if normalized.get("duplicate_of"):
@@ -745,8 +742,11 @@ class Sidecar:
         out = exec_out(self.sandbox.name, ["ss", "-tnp"])
         if not out:
             return
+        from internal.netscope import es_del_harness
+
         for row in _parse_ss(out):
-            if not _usable_ss_row(row):
+            # Lo del propio harness (npm, node, el CLI del modelo) no es tráfico del agente
+            if not _usable_ss_row(row) or es_del_harness(row.get("proc")):
                 continue
             key = f"{row['dst_ip']}:{row['dst_port']}:{row['proto']}:{row['pid']}"
             if key in self._seen_conns:
@@ -829,10 +829,7 @@ class Sidecar:
                 snap["commands_count"] = max(int(snap.get("commands_count") or 0), n)
         except (OSError, json.JSONDecodeError):
             pass
-        self.stats_path.write_text(
-            json.dumps(snap, indent=2, ensure_ascii=False) + "\n",
-            encoding="utf-8",
-        )
+        escribir(self.stats_path, json.dumps(snap, indent=2, ensure_ascii=False) + "\n")
 
 
 def _stringify_evidence_blob(ev: Any) -> str:

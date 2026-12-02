@@ -68,11 +68,27 @@ def main(argv: list[str] | None = None) -> int:
     def gc_loop():
         import time
 
+        from web.app import calentar_runs_cerrados
+
         while True:
             time.sleep(60)
             ctx.login.gc()
+            calentar_runs_cerrados(ctx.manager)   # el run que acaba de cerrar, listo para abrirlo
 
     threading.Thread(target=gc_loop, daemon=True).start()
+
+    # El catálogo de modelos tarda segundos en hacerse: se prepara al arrancar, no al abrir Lanzar
+    from web.catalog import catalog
+
+    threading.Thread(target=lambda: catalog(cfg), name="aegis-catalogo", daemon=True).start()
+    from web.app import _calcular_doctor
+
+    threading.Thread(target=lambda: _calcular_doctor(ctx), name="aegis-doctor", daemon=True).start()
+    # La primera lista de runs lee todas las carpetas (~5 s): mejor antes de que alguien abra la web
+    # y el detalle y la consola de los runs cerrados (los largos tardan segundos la 1ª vez)
+    from web.app import calentar_runs_cerrados
+
+    threading.Thread(target=lambda: calentar_runs_cerrados(ctx.manager), name="aegis-runs", daemon=True).start()
 
     shown = _display_bind_host(args.host)
     print(f"aegis-web: http://{shown}:{args.port}  (bind {args.host})", file=sys.stderr)

@@ -17,7 +17,19 @@ export function renderRunDetail(view, run) {
   wrap.appendChild(head); wrap.appendChild(missionHost); wrap.appendChild(tabsHost);
   view.appendChild(wrap);
 
+  // La cabecera se rehace al cambiar pausa, cierre o fase de la conciencia: lo escrito en Steer
+  // (texto, cursor y foco) se conserva
   const paintHead = (r) => {
+    const antes = head.querySelector("#steer-in");
+    const guardado = antes ? { v: antes.value, foco: document.activeElement === antes, a: antes.selectionStart, b: antes.selectionEnd } : null;
+    pintarCabeza(r);
+    const ahora = head.querySelector("#steer-in");
+    if (guardado && ahora && guardado.v) {
+      ahora.value = guardado.v;
+      if (guardado.foco) { ahora.focus({ preventScroll: true }); try { ahora.setSelectionRange(guardado.a, guardado.b); } catch {} }
+    } else if (guardado && ahora && guardado.foco) ahora.focus({ preventScroll: true });
+  };
+  const pintarCabeza = (r) => {
     head.innerHTML = "";
     state._runLabel = runTitle(r);
     const crumb = $("#crumb-run");
@@ -39,6 +51,27 @@ export function renderRunDetail(view, run) {
           await abortRunWithReport(runId, { force: closing });
         }
       } }));
+      // Encender o apagar la conciencia con el run en marcha (no si está apagada en todo Aegis)
+      const cc = r.conscience || {};
+      if (cc.enabled !== false) {
+        const activa = cc.activa !== false;
+        const texto = activa ? "Conciencia: activa" : "Conciencia: apagada";
+        const ayuda = activa
+          ? "Apagarla: sin revisiones ni cortes por atasco. Siguen el timeout, el respaldo, Steer, Abortar y la comprobación de hallazgos."
+          : "Encenderla: vuelve a revisar el run (la primera revisión, en 12 min).";
+        const b = el("button", { class: "btn small icon" + (activa ? " ghost" : " warnbtn"), "aria-pressed": activa ? "true" : "false", "aria-label": texto, title: ayuda, html: ICON.shield.replace("<svg ", "<svg class=\"ic\" ") + "<span>" + texto + "</span>" });
+        b.addEventListener("click", async () => {
+          b.setAttribute("disabled", "");
+          try {
+            await api.post(`/api/runs/${runId}/conscience`, { activa: !activa });
+            toast(activa
+              ? (r.paused ? "Conciencia apagada. El run sigue en pausa: pulsa Reanudar." : "Conciencia apagada")
+              : "Conciencia activada: primera revisión en 12 min", "ok");
+            refreshHeader(); reload();
+          } catch (e) { toast(e.message, "err"); b.removeAttribute("disabled"); }
+        });
+        controls.appendChild(b);
+      }
       if (r.conscience && r.conscience.phase === "dead") {
         controls.appendChild(el("button", { class: "btn small icon", html: ICON.refresh + "<span>Reenganchar</span>", onclick: async () => { try { const out = await api.post(`/api/runs/${runId}/watch`); toast(out && out.already ? "El reloj ya estaba vivo" : "Reloj reenganchado", "ok"); refreshHeader(); reload(); } catch (e) { toast(e.message, "err"); } } }));
       }
@@ -441,7 +474,7 @@ export function renderRunDetail(view, run) {
 
   if (isLive) {
     const clock = setInterval(() => { if (state.view !== "operar") { clearInterval(clock); return; } tickClock(); }, 1000);
-    const iv = setInterval(() => { if (state.view !== "operar") { clearInterval(iv); return; } poll(); }, 4000);
+    const iv = setInterval(() => { if (state.view !== "operar") { clearInterval(iv); return; } if (!document.hidden) poll(); }, 4000);
     state.es._tick = { close: () => { clearInterval(clock); clearInterval(iv); } };
   }
 }

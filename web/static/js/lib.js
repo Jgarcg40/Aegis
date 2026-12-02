@@ -99,7 +99,14 @@ export function ansiScreen(rows = 28, cols = 100) {
 export const TOKEN = (() => {
   try {
     const q = new URL(location.href).searchParams.get("token");
-    if (q) { localStorage.setItem("aegis_token", q); return q; }
+    if (q) {
+      localStorage.setItem("aegis_token", q);
+      // Fuera de la barra de direcciones (y del historial) en cuanto se ha guardado
+      const u = new URL(location.href);
+      u.searchParams.delete("token");
+      history.replaceState(history.state, "", u.pathname + u.search + u.hash);
+      return q;
+    }
     return localStorage.getItem("aegis_token") || "";
   } catch { return ""; }
 })();
@@ -124,13 +131,39 @@ export function evidenceIsFile(rel) {
   return s.includes("/") || /\.[A-Za-z0-9]{1,8}$/.test(s);
 }
 
+// Con AEGIS_WEB_TOKEN puesto, la API responde 401 sin token: en vez de fallar en silencio (la web
+// parecía rota), se pide una vez y se guarda en este navegador. El servidor nunca lo entrega.
+let _pidiendoToken = false;
+async function pedirToken() {
+  if (_pidiendoToken) return;
+  _pidiendoToken = true;
+  const { openPrompt } = await import("./modals.js");
+  const t = await openPrompt({
+    title: "Token de Aegis",
+    message: "Esta instancia pide el token de acceso (AEGIS_WEB_TOKEN). Se guarda solo en este navegador.",
+    password: true, okLabel: "Entrar", cancelLabel: "Ahora no", maxlength: 512,
+  });
+  if (t && t.trim()) {
+    try { localStorage.setItem("aegis_token", t.trim()); } catch {}
+    location.reload();
+    return;
+  }
+  // «Ahora no»: no se vuelve a preguntar hasta recargar (si no, el refresco lo reabre cada 5 s)
+  toast("Sin token la web no puede leer datos. Recarga la página para introducirlo.", "err");
+}
+export async function pedir(p, init) {
+  const r = await fetch(p, init);
+  if (r.status === 401) pedirToken();
+  return r;
+}
+
 export const _getInflight = new Map();
 export const api = {
   async get(p) {
     const hit = _getInflight.get(p);
     if (hit) return hit;
     const job = (async () => {
-      const r = await fetch(p, { headers: authHeaders() });
+      const r = await pedir(p, { headers: authHeaders() });
       if (!r.ok) throw new Error((await r.json().catch(() => ({}))).error || r.status);
       return r.json();
     })();
@@ -138,27 +171,27 @@ export const api = {
     try { return await job; }
     finally { if (_getInflight.get(p) === job) _getInflight.delete(p); }
   },
-  async getText(p) { const r = await fetch(p, { headers: authHeaders() }); if (!r.ok) throw new Error(r.status); return r.text(); },
+  async getText(p) { const r = await pedir(p, { headers: authHeaders() }); if (!r.ok) throw new Error(r.status); return r.text(); },
   async post(p, body, opts = {}) {
-    const r = await fetch(p, { method: "POST", headers: authHeaders({ "Content-Type": "application/json" }), body: JSON.stringify(body || {}), signal: opts.signal });
+    const r = await pedir(p, { method: "POST", headers: authHeaders({ "Content-Type": "application/json" }), body: JSON.stringify(body || {}), signal: opts.signal });
     const j = await r.json().catch(() => ({}));
     if (!r.ok) throw new Error(j.error || r.status);
     return j;
   },
   async upload(p, file, name) {
-    const r = await fetch(p, { method: "POST", headers: authHeaders({ "X-Aegis-Name": encodeURIComponent(name || file.name) }), body: file });
+    const r = await pedir(p, { method: "POST", headers: authHeaders({ "X-Aegis-Name": encodeURIComponent(name || file.name) }), body: file });
     const j = await r.json().catch(() => ({}));
     if (!r.ok) throw new Error(j.error || r.status);
     return j;
   },
   async del(p, body) {
     const headers = body ? authHeaders({ "Content-Type": "application/json" }) : authHeaders();
-    const r = await fetch(p, { method: "DELETE", headers, body: body ? JSON.stringify(body) : undefined });
+    const r = await pedir(p, { method: "DELETE", headers, body: body ? JSON.stringify(body) : undefined });
     const j = await r.json().catch(() => ({}));
     if (!r.ok) throw new Error(j.error || r.status);
     return j;
   },
-  async patch(p, body) { const r = await fetch(p, { method: "PATCH", headers: authHeaders({ "Content-Type": "application/json" }), body: JSON.stringify(body || {}) }); const j = await r.json().catch(() => ({})); if (!r.ok) throw new Error(j.error || r.status); return j; },
+  async patch(p, body) { const r = await pedir(p, { method: "PATCH", headers: authHeaders({ "Content-Type": "application/json" }), body: JSON.stringify(body || {}) }); const j = await r.json().catch(() => ({})); if (!r.ok) throw new Error(j.error || r.status); return j; },
 };
 
 export const ICON = {
@@ -218,6 +251,35 @@ export function targetStr(t) {
 }
 export function cardTarget(r) {
   return ((r && r.targets) || []).map(targetStr).filter(Boolean).join(", ");
+}
+
+// Interruptores (.toggle) y tarjetas de elección (.seg-card) son divs con clic: se les da rol,
+// foco y teclado (Espacio o Intro), y su aria-checked sigue a la clase on/active
+export function accesibles(root) {
+  const marcar = (n, cls) => n.setAttribute("aria-checked", n.classList.contains(cls) ? "true" : "false");
+  const pares = [[".toggle", "switch", "on"], [".seg-card", "radio", "active"]];
+  for (const [sel, rol, cls] of pares) {
+    root.querySelectorAll(sel).forEach((n) => {
+      if (n.dataset.accesible) return;
+      n.dataset.accesible = "1";
+      const conTeclado = n.getAttribute("role") === "button";   // el() ya le puso Intro y Espacio
+      n.setAttribute("role", rol);
+      n.tabIndex = 0;
+      const nombre = n.querySelector(".tg-label, .sc-name");
+      if (nombre) n.setAttribute("aria-label", nombre.textContent.trim());
+      marcar(n, cls);
+      new MutationObserver(() => {
+        marcar(n, cls);
+        n.setAttribute("aria-disabled", n.classList.contains("locked") ? "true" : "false");
+      }).observe(n, { attributes: true, attributeFilter: ["class"] });
+      if (!conTeclado) n.addEventListener("keydown", (e) => {
+        if (e.target !== n || (e.key !== " " && e.key !== "Enter")) return;
+        e.preventDefault();
+        n.click();
+      });
+    });
+  }
+  root.querySelectorAll(".segmented").forEach((g) => g.setAttribute("role", "radiogroup"));
 }
 
 export function toast(msg, kind = "") {

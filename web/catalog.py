@@ -3,6 +3,7 @@ from __future__ import annotations
 import json
 import re
 import subprocess
+import threading
 import time
 import urllib.request
 from pathlib import Path
@@ -286,10 +287,26 @@ def _default_opencode_id(cfg: Config) -> str:
     return ""
 
 
+_RENOVANDO = threading.Lock()
+
+
+def _renovar(cfg: Config) -> None:
+    try:
+        _CATALOG["payload"] = _build_catalog(cfg)
+        _CATALOG["ts"] = time.time()
+    finally:
+        _RENOVANDO.release()
+
+
 def catalog(cfg: Config, refresh: bool = False) -> dict:
+    """Con un catálogo ya hecho se contesta al momento: si está caducado se rehace por detrás
+    (rehacerlo tarda varios segundos y dejaba Lanzar en «cargando…»). Solo espera la primera
+    vez y cuando se pide refrescar."""
     now = time.time()
     cached = _CATALOG.get("payload")
-    if not refresh and cached is not None and now - float(_CATALOG.get("ts") or 0) < _CATALOG_TTL:
+    if not refresh and cached is not None:
+        if now - float(_CATALOG.get("ts") or 0) >= _CATALOG_TTL and _RENOVANDO.acquire(blocking=False):
+            threading.Thread(target=_renovar, args=(cfg,), name="aegis-catalogo", daemon=True).start()
         return cached
     payload = _build_catalog(cfg, refresh=refresh)
     _CATALOG["payload"] = payload

@@ -1,6 +1,7 @@
 import { $, ICON, VIEW_TITLES, api, cardTarget, cardTitle, closeStreams, el, heroShield, state, toast } from "./lib.js";
 import { ctfChip, paintLiveChip, sshBit, sshChip, statusBadge } from "./runinfo.js";
 import { loadingBox, renderRunDetail } from "./rundetail.js";
+import { precargarConsola } from "./console.js";
 import { renderLanzar } from "./lanzar.js";
 import { openReport, openRun, renderHistorial } from "./historial.js";
 import { renderCuentas } from "./cuentas.js";
@@ -34,7 +35,13 @@ export function setView(v, opts) {
 export function parseHash() {
   const parts = (location.hash || "").replace(/^#\/?/, "").split("/").filter(Boolean);
   if (!parts.length) return { view: "operar" };
-  if (parts[0] === "run" && parts[1]) return { view: "operar", runId: decodeURIComponent(parts[1]), tab: parts[2] || null };
+  if (parts[0] === "run" && parts[1]) {
+    // El id va luego en rutas de la API: solo el formato de un id de run (nada de «../»)
+    let id = "";
+    try { id = decodeURIComponent(parts[1]); } catch { id = ""; }
+    if (/^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/.test(id) && !id.includes("..")) return { view: "operar", runId: id, tab: parts[2] || null };
+    return { view: "historial" };
+  }
   if (parts[0] === "modelos") return { view: "cuentas" };
   if (["operar", "lanzar", "historial", "cuentas"].includes(parts[0])) return { view: parts[0] };
   return { view: "operar" };
@@ -50,7 +57,9 @@ for (const b of document.querySelectorAll("#nav button")) b.addEventListener("cl
 export async function render() {
   const gen = (state.renderGen = (state.renderGen || 0) + 1);
   const view = $("#view");
-  view.dataset.view = state.viewRun ? "run" : state.view;
+  const nueva = state.viewRun ? "run" : state.view;
+  if (view.dataset.view !== nueva) view.scrollTop = 0;   // otra vista: se empieza por arriba
+  view.dataset.view = nueva;
   try {
     if (state.view === "operar") await renderOperar(view, gen);
     else if (state.view === "lanzar") await renderLanzar(view, gen);
@@ -61,6 +70,19 @@ export async function render() {
     view.innerHTML = "";
     view.appendChild(el("div", { class: "empty" }, el("div", { class: "em-title" }, "Error"), e.message));
   }
+  if (state.renderGen === gen) vigilarTitulo(view);
+}
+
+// El título de la barra de arriba repite el de la página: solo se ve cuando ese ya no se ve
+let _tituloIO = null;
+function vigilarTitulo(view) {
+  const bar = $("#topbar");
+  if (!bar) return;
+  if (_tituloIO) _tituloIO.disconnect();
+  const h1 = view.querySelector(":scope > .page-head h1, :scope > .page-head-row h1");
+  if (!h1 || !window.IntersectionObserver) { bar.classList.remove("titulo-oculto"); return; }
+  _tituloIO = new IntersectionObserver(([e]) => bar.classList.toggle("titulo-oculto", e.isIntersecting));
+  _tituloIO.observe(h1);
 }
 
 export function dropCatalog() { state.catalog = null; state.catalogTs = 0; }
@@ -322,12 +344,20 @@ export async function renderOperar(view, gen) {
       target = runs.find((r) => r.live && r.status !== "ended") || null;
     }
   }
+  let detalle = null;   // si ya se pidió el detalle, no se vuelve a pedir
   if (wantId && !target) {
-    target = await api.get(`/api/runs/${wantId}`).catch(() => null);
+    target = detalle = await api.get(`/api/runs/${wantId}`).catch(() => null);
     if (gen && state.renderGen !== gen) return;
   }
   if (target) {
-    const detail = await api.get(`/api/runs/${target.run_id}`).catch(() => target);
+    const rid = target.run_id;
+    const consolaVacia = !((state.consoleCache || {})[rid] || {}).items?.length;
+    if ((state.routeTab || "consola") === "consola" && consolaVacia) precargarConsola(rid);
+    if (state.operarFace !== "run:" + rid && state.operarFace !== "live:" + rid) {
+      view.innerHTML = "";
+      view.appendChild(loadingBox("cargando run\u2026"));
+    }
+    const detail = detalle || await api.get(`/api/runs/${rid}`).catch(() => target);
     if (gen && state.renderGen !== gen) return;
     state.operarFace = state.viewRun ? "run:" + target.run_id : "live:" + target.run_id;
     view.innerHTML = "";
@@ -391,7 +421,7 @@ export function renderOperarIdle(view, runs) {
     const s = r._stats || {};
     const sev = s.findings_by_severity || {};
     const tgt = cardTarget(r);
-    grid.appendChild(el("div", { class: "run-card", onclick: () => openRun(r.run_id) },
+    const card = el("div", { class: "run-card", role: "link", "aria-label": "Abrir " + cardTitle(r), onclick: () => openRun(r.run_id) },
       el("div", { class: "rc-top" },
         el("div", { class: "rc-name" },
           el("span", { class: "rc-title" }, cardTitle(r)),
@@ -407,7 +437,8 @@ export function renderOperarIdle(view, runs) {
         el("div", { class: "sev-row" }, ...sevMini(sev)),
         el("button", { class: "btn ghost small", onclick: (e) => { e.stopPropagation(); openReport(r.run_id); } }, "Informe"),
       ),
-    ));
+    );
+    grid.appendChild(card);
   }
   view.appendChild(grid);
 }

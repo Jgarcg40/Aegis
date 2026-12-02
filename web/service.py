@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import concurrent.futures
 import ipaddress
 import json
 import os
@@ -26,6 +27,8 @@ from internal.inbox import (
 from internal.jobs import write_steer
 from internal.report import _is_noise_argv, load_findings
 from internal.conscience import public_status
+from web.cachedisco import Cache
+from internal.netscope import VIAS_DIRECTAS, clasificar as clasificar_red, es_del_harness, privada_fuera
 from internal.flagspec import build_contract, clean_flags, finding_is_draft, load_contract
 from internal.run import (
     _RUN_DIR_RE,
@@ -42,7 +45,7 @@ from internal.run import (
     watch_pid_alive,
     write_meta_dict,
 )
-from internal.sandbox import container_state, pause as docker_pause, running, unpause as docker_unpause
+from internal.sandbox import container_name, container_state, pause as docker_pause, running, unpause as docker_unpause
 from internal.targets import target_str
 from internal.telemetry import usage_from_console
 
@@ -72,10 +75,24 @@ SYSTEM_NAMES = {
     ".doc-grace-at", ".doc-grace-why", ".doc-grace-steer", ".doc-grace-noted",
     ".doc-grace-cut", ".doc-done", ".force-end", ".ctf-doc-steer",
 }
-# password del server OpenCode: no servir ni listar
-SECRET_NAMES = {".serve"}
+# Con contraseñas o rutas del host: ni se listan ni se sirven. .serve (servidor OpenCode),
+# .ssh-jump.json (contraseña SSH del salto), configuración de Cursor y backend del juez (runs viejos)
+_CACHE_DETALLE = Cache("cache-detalle.json")
+
+
+def _host_de_target(t: str) -> str:
+    """«http://app.lab:8080/x» o «app.lab:8080» → «app.lab»."""
+    t = str(t or "").strip().lower()
+    if "://" in t:
+        t = t.split("://", 1)[1]
+    t = t.split("/", 1)[0]
+    if t.startswith("["):
+        return t[1:].split("]", 1)[0]
+    return t.rsplit(":", 1)[0] if t.count(":") == 1 else t
+SECRET_NAMES = {".serve", ".ssh-jump.json", ".cursor-cli-config.json", ".conscience-backend.json"}
 
 _PTR_CACHE: dict[str, str] = {}
+_PTR_POOL = concurrent.futures.ThreadPoolExecutor(max_workers=2, thread_name_prefix="aegis-ptr")
 
 # -oN de nmap no cuenta. Cada orden va en su línea.
 _DOWNLOAD_TOOL_RE = re.compile(
@@ -158,6 +175,7 @@ class QueueItem:
     backup_harness: str = ""
     backup_model: str = ""
     persist: bool = True
+    conscience: bool | None = None   # None: activa en un run nuevo; al retomar, la del original
     resume: str = ""
     title: str = ""
     ctf: bool = False
@@ -185,6 +203,14 @@ def _queue_disk_row(item: QueueItem) -> dict:
     row = asdict(item)
     row.pop("ssh_pass", None)
     return row
+
+
+def guardar_yaml(path: Path, raw: dict) -> None:
+    import yaml
+
+    tmp = path.with_suffix(".yaml.tmp")
+    tmp.write_text(yaml.safe_dump(raw, sort_keys=False, allow_unicode=True), encoding="utf-8")
+    tmp.replace(path)
 
 
 class RunManager:
@@ -289,6 +315,7 @@ class RunManager:
         tmp.replace(self.queue_path)
 
     def _invalidate_run_views(self, run_id: str = "") -> None:
+        _CACHE_DETALLE.olvidar(run_id)
         with self._stats_lock:
             self._list_cache = None
             if run_id:
@@ -364,6 +391,7 @@ class RunManager:
             backup_harness=str(params.get("backup_harness") or ""),
             backup_model=str(params.get("backup_model") or ""),
             persist=bool(params.get("persist", True)),
+            conscience=None if params.get("conscience") is None else bool(params.get("conscience")),
             resume=str(params.get("resume") or ""),
             title=title,
             ctf=ctf,
@@ -553,6 +581,8 @@ class RunManager:
             argv += ["--inbox", str(staging_dir(self.cfg, item.inbox))]
         if not item.persist:
             argv += ["--no-persist"]
+        if item.conscience is not None:
+            argv += ["--con-conciencia" if item.conscience else "--sin-conciencia"]
         if item.backup_model:
             argv += ["--backup-model", item.backup_model]
             if item.backup_harness:
@@ -593,6 +623,7 @@ class RunManager:
             self._save_queue()
             fh.close()
             return
+        fh.close()   # el proceso hijo tiene su propia copia del descriptor
         self._current = item
         threading.Thread(
             target=self._resolve_run_id, args=(item, log), name="aegis-web-rid", daemon=True
@@ -677,7 +708,7 @@ class RunManager:
             return False
         if str(meta.get("status") or "") == "ended":
             return False
-        name = str(meta.get("container") or f"aegis-run-{rid}")
+        name = container_name(rid)
         if not running(name):
             return False
         if watch_pid_alive(root):
@@ -703,6 +734,7 @@ class RunManager:
         except OSError:
             fh.close()
             return False
+        fh.close()   # el proceso hijo tiene su propia copia del descriptor
         target = ""
         for row in meta.get("targets") or []:
             target = target_str(row)
@@ -857,7 +889,7 @@ class RunManager:
         root = self.cfg.runs_dir() / run_id
         try:
             meta = read_meta(root)
-            return meta.get("container") or f"aegis-run-{run_id}"
+            return container_name(run_id)
         except SystemExit:
             return f"aegis-run-{run_id}"
 
@@ -885,6 +917,18 @@ class RunManager:
                 except OSError:
                     pass
         fold_open_pause(root)
+
+    def set_conscience(self, run_id: str, activa: bool) -> dict:
+        from internal.conscience import enabled, poner_activa
+
+        root = self.cfg.runs_dir() / run_id
+        if not (root / "meta.json").is_file():
+            raise FileNotFoundError(run_id)
+        if not enabled():
+            raise ValueError("la conciencia está apagada en todo Aegis (AEGIS_CONSCIENCE=0)")
+        datos = poner_activa(root, activa)
+        self._invalidate_run_views(run_id)
+        return datos
 
     def pause(self, run_id: str) -> bool:
         st = container_state(self._container_name(run_id))
@@ -1011,6 +1055,7 @@ class RunManager:
                 "backup_harness": extra.get("backup_harness") or meta.get("backup_harness") or "",
                 "backup_model": extra.get("backup_model") or meta.get("backup_model") or "",
                 "persist": bool(extra.get("persist", True)),
+                "conscience": extra.get("conscience"),
                 "resume": run_id,
                 "title": extra.get("title") if extra.get("title") is not None else (meta.get("title") or ""),
                 "ctf": ctf,
@@ -1119,7 +1164,7 @@ class RunManager:
                 meta["pause_reason"] = self._pause_reason(meta_path.parent)
                 meta["pause_until"] = self._pause_until(meta_path.parent)
                 if is_live:
-                    st = container_state(meta.get("container") or f"aegis-run-{meta.get('run_id')}")
+                    st = container_state(container_name(meta_path.parent.name))
                     meta["paused"] = bool(st.get("paused") or meta["pause_reason"])
                     meta["doc_grace"] = doc_grace_info(meta_path.parent)
                     meta["conscience"] = public_status(
@@ -1136,6 +1181,9 @@ class RunManager:
     def run_detail(self, run_id: str) -> dict:
         if live_id(self.cfg) == run_id:
             return self._run_detail_uncached(run_id)
+        terminado = self._detalle_terminado(run_id)
+        if terminado is not None:
+            return terminado
         now = time.monotonic()
         with self._stats_lock:
             hit = self._detail_cache.get(run_id)
@@ -1156,6 +1204,34 @@ class RunManager:
                 self._detail_cache[run_id] = (time.monotonic(), meta)
             return meta
 
+    def _detalle_terminado(self, run_id: str) -> dict | None:
+        """Detalle de un run cerrado: de la caché si sus ficheros no cambiaron (rehacerlo relee
+        toda la consola). None si el run no está cerrado."""
+        from internal.conscience import host_dir
+        from web.cachedisco import firma_run
+
+        root = self.cfg.runs_dir() / run_id
+        meta = self._read_json(root / "meta.json") or {}
+        if str(meta.get("status") or "") != "ended":
+            return None
+        host = host_dir(root)
+        lock = self._detalle_lock(run_id)
+        with lock:
+            datos = _CACHE_DETALLE.leer(run_id, firma_run(root, host), host)
+            if datos is not None:
+                return datos
+            datos = self._run_detail_uncached(run_id)
+            # La firma, después: al calcular el detalle se puede reescribir algún fichero del run
+            _CACHE_DETALLE.guardar(run_id, firma_run(root, host), host, datos)
+            return datos
+
+    def _detalle_lock(self, run_id: str) -> threading.Lock:
+        with self._stats_lock:
+            lock = self._detail_locks.get(run_id)
+            if lock is None:
+                lock = self._detail_locks[run_id] = threading.Lock()
+            return lock
+
     def _run_detail_uncached(self, run_id: str) -> dict:
         root = self.cfg.runs_dir() / run_id
         if not root.is_dir():
@@ -1167,7 +1243,7 @@ class RunManager:
         meta["pause_reason"] = self._pause_reason(root)
         meta["pause_until"] = self._pause_until(root)
         if is_live:
-            st = container_state(meta.get("container") or f"aegis-run-{run_id}")
+            st = container_state(container_name(run_id))
             meta["paused"] = bool(st.get("paused") or meta["pause_reason"])
             meta["container_status"] = st.get("status")
             meta["doc_grace"] = doc_grace_info(root)
@@ -1586,7 +1662,7 @@ class RunManager:
             raise FileNotFoundError(run_id) from exc
         if str(meta.get("status") or "") == "ended":
             raise ValueError("el run ya terminó")
-        name = str(meta.get("container") or f"aegis-run-{run_id}")
+        name = container_name(run_id)
         if not running(name):
             raise ValueError("el contenedor no está vivo")
         if watch_pid_alive(root):
@@ -1677,6 +1753,7 @@ class RunManager:
         tool_counts: dict[str, int] = {}
         tools_recent: list[dict] = []
         net: dict[str, dict] = {}
+        red_eventos: list[tuple[str, dict]] = []
         downloads: list[dict] = []
         dns_names: dict[str, str] = {}
 
@@ -1719,6 +1796,7 @@ class RunManager:
                         "exit": p.get("exit"), "call_id": p.get("call_id") or "",
                     })
                 elif typ in ("net.conn", "net.out_of_scope"):
+                    red_eventos.append((typ, p))
                     self._accumulate_net(net, p, ts, typ, targets)
 
         audit = root / ".audit" / "commands.jsonl"
@@ -1771,6 +1849,20 @@ class RunManager:
         for t in tools_recent:
             n = t["name"]
             tool_counts[n] = tool_counts.get(n, 0) + 1
+
+        # Fuera de scope de verdad: sin el tráfico del harness ni las consultas web sueltas a
+        # internet (esas quedan como «internet», sin alarma)
+        alarma, internet = clasificar_red(red_eventos, targets)
+        propias = {str(p.get("src") or "") for _t, p in red_eventos} - {""}
+        for row in net.values():
+            clave = f"{row['dst_ip']}:{row['dst_port']}"
+            if row.get("out_of_scope") or clave in internet:
+                row["out_of_scope"] = clave in alarma
+                row["internet"] = clave in internet
+            # Lo que el agente tocó a mano con nmap, nc, curl…: un escaneo SYN no llega a ss
+            if not row.get("out_of_scope") and row.get("via") in VIAS_DIRECTAS \
+                    and privada_fuera(row["dst_ip"], targets, propias, row.get("via") or ""):
+                row["out_of_scope"] = True
 
         # PTR best-effort (solo pestaña Red; Comandos no espera DNS inverso).
         net_list = list(net.values())
@@ -2266,9 +2358,12 @@ class RunManager:
         try:
             addr = ipaddress.ip_address(s)
         except ValueError:
-            if any(s.endswith(t) or t.endswith(s) for t in targets):
+            # Un nombre es interno si es un target o un subdominio suyo (nginx.org no lo es)
+            nombres = {_host_de_target(t) for t in targets} - {""}
+            h = s.lower().rstrip(".")
+            if any(h == n or h.endswith("." + n) for n in nombres):
                 return "internal"
-            return "internal" if "." in s else "external"
+            return "internal" if "." not in h else "external"
         if addr.is_loopback or s in {"0.0.0.0", "::"}:
             return "local"
         if s in targets:
@@ -2279,7 +2374,7 @@ class RunManager:
 
     def _accumulate_net(self, net: dict, p: dict, ts: str, typ: str, targets: list[str]) -> None:
         dst_ip = str(p.get("dst_ip") or "")
-        if self._skip_net_host(dst_ip):
+        if self._skip_net_host(dst_ip) or es_del_harness(p.get("proc")):
             return
         # Un barrido deja miles de SYN-SENT (puertos cerrados). Destino = sesión
         # que llegó a establecerse, no cada sonda.
@@ -2516,15 +2611,12 @@ class RunManager:
     def _ptr(ip: str) -> str:
         if ip in _PTR_CACHE:
             return _PTR_CACHE[ip]
-        name = ""
-        old = socket.getdefaulttimeout()
+        # gethostbyaddr no tiene plazo propio (setdefaulttimeout no le afecta y cambiaba el de
+        # todos los hilos): se espera 0,4 s en un hilo aparte y, si no llega, sin nombre
         try:
-            socket.setdefaulttimeout(0.4)
-            name = socket.gethostbyaddr(ip)[0]
-        except (OSError, socket.herror, socket.gaierror):
+            name = _PTR_POOL.submit(socket.gethostbyaddr, ip).result(timeout=0.4)[0]
+        except (OSError, socket.herror, socket.gaierror, concurrent.futures.TimeoutError):
             name = ""
-        finally:
-            socket.setdefaulttimeout(old)
         _PTR_CACHE[ip] = name
         return name
 
@@ -2632,6 +2724,10 @@ class RunManager:
             model=spec["model"], endpoint=endpoint,
         )
         self.cfg.raw.setdefault("models", {})[provider] = spec
+        # Se guarda antes de sondear: local_providers() relee aegis.yaml y, con el fichero viejo,
+        # volvía a poner el endpoint anterior
+        models[provider] = spec
+        guardar_yaml(cfg_path, raw)
         entry = next((x for x in local_providers(self.cfg) if x.get("provider") == provider), {})
         names = list(entry.get("models") or [])
         if provider == "ollama" and names and spec.get("model") in {"", "llama3.1", "local"}:
@@ -2641,9 +2737,7 @@ class RunManager:
                 model=spec["model"], endpoint=endpoint,
             )
         models[provider] = spec
-        tmp = cfg_path.with_suffix(".yaml.tmp")
-        tmp.write_text(yaml.safe_dump(raw, sort_keys=False, allow_unicode=True), encoding="utf-8")
-        tmp.replace(cfg_path)
+        guardar_yaml(cfg_path, raw)   # con el modelo de Ollama elegido tras sondear
         return {
             "provider": provider,
             "endpoint": entry.get("endpoint") or endpoint,

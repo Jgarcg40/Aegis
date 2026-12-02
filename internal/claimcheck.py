@@ -102,10 +102,9 @@ def load_state(out_dir: Path) -> dict[str, Any]:
 
 
 def save_state(out_dir: Path, st: dict[str, Any]) -> None:
-    dest = out_dir / STATE_NAME
-    tmp = dest.with_name(dest.name + ".tmp")
-    tmp.write_text(json.dumps(st, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
-    tmp.replace(dest)
+    from internal.escritura import escribir_atomico
+
+    escribir_atomico(out_dir / STATE_NAME, json.dumps(st, indent=2, ensure_ascii=False) + "\n")
 
 
 def account_fp(row: dict[str, Any]) -> str:
@@ -348,6 +347,8 @@ def _claim_console(out_dir: Path, needles: list[str]) -> str:
 
 
 def _evidence_heads(out_dir: Path, findings: list[dict[str, Any]]) -> str:
+    from internal.conscience import _dentro, _leer_seguro
+
     chunks: list[str] = []
     n = 0
     for f in findings:
@@ -362,12 +363,13 @@ def _evidence_heads(out_dir: Path, findings: list[dict[str, Any]]) -> str:
             if not path.is_file():
                 alt = out_dir / "evidence" / Path(rel).name
                 path = alt if alt.is_file() else path
-            if not path.is_file():
+            # Ni el fichero ni sus carpetas pueden ser enlaces fuera del run (iría al juez)
+            if not path.is_file() or not _dentro(path, out_dir):
                 continue
-            try:
-                text = path.read_text(encoding="utf-8", errors="replace")[:1500]
-            except OSError:
+            raw = _leer_seguro(path, 1500)
+            if raw is None:
                 continue
+            text = raw.decode("utf-8", errors="replace")
             chunks.append(f"## {rel}\n{text}")
             n += 1
             if n >= 6:
@@ -482,6 +484,9 @@ def _emit(out_dir: Path, action: str, what: str) -> None:
         "timestamp": _iso(_now()),
     }
     _append_console(out_dir, f"{rec['timestamp']} {json.dumps(rec, ensure_ascii=False)}\n")
+
+
+_FID_RE = re.compile(r"F-\d{1,6}")
 
 
 def _next_fid(out_dir: Path) -> str:
@@ -715,14 +720,16 @@ def _apply_finding_ops(
     st = load_state(out_dir)
     verified = dict(st.get("findings") or {})
     existing = {str(f.get("id") or ""): f for f in load_findings(out_dir)}
-    dest = out_dir / "findings"
-    dest.mkdir(parents=True, exist_ok=True)
     done: list[str] = []
     n_mut = 0
 
     def write_card(fid: str, data: dict[str, Any]) -> None:
-        path = dest / f"{fid}.json"
-        path.write_text(json.dumps(data, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
+        # El id lo propone el juez a partir de lo que dejó el agente: solo F-nnn, nada de rutas
+        if not _FID_RE.fullmatch(fid):
+            return
+        from internal.escritura import escribir_bajo
+
+        escribir_bajo(out_dir, f"findings/{fid}.json", json.dumps(data, indent=2, ensure_ascii=False) + "\n")
 
     for raw in ops:
         if n_mut >= ACTION_CAP:

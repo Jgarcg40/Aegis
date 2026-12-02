@@ -716,7 +716,8 @@ def timeline(root: Path, *, ctf: bool | None = None) -> list[dict[str, Any]]:
 
     hit = min(got, key=_foot_key) if got else None
     foothold_ts = _ts_of("cred", first_cred) or _ts_of("access", first_acc) or str((hit or {}).get("ts") or "")
-    foothold_ok = bool(creds or access or hit or str(eng.get("phase") or "") not in {"", "recon"})
+    # La fase la pone el agente: «foothold» es que lo está intentando, no que lo tenga
+    foothold_ok = bool(creds or access or hit or str(eng.get("phase") or "") in {"exploit", "post"})
     add(
         "foothold",
         "Foothold",
@@ -810,6 +811,12 @@ def mission_view(root: Path, *, ctf: bool | None = None) -> dict[str, Any]:
     }
 
 
+def _conciencia_de(root: Path) -> bool:
+    from internal.conscience import activa_en_run
+
+    return activa_en_run(root)
+
+
 def launch_preset(root: Path, meta: dict[str, Any] | None = None) -> dict[str, Any]:
     meta = meta if isinstance(meta, dict) else _read_json(root / "meta.json")
     brief = _read_json(root / "brief.json")
@@ -843,6 +850,7 @@ def launch_preset(root: Path, meta: dict[str, Any] | None = None) -> dict[str, A
         "backup_harness": str(meta.get("backup_harness") or ""),
         "backup_model": str(meta.get("backup_model") or ""),
         "persist": True,
+        "conscience": _conciencia_de(root),
         "ssh": bool(ssh_host),
         "ssh_host": ssh_host,
         "ssh_user": ssh_user,

@@ -31,12 +31,12 @@ from internal.sandbox import image_exists, require_docker
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(
         prog="aegis",
-        description="Orquestador on-premise de pentesting autorizado. Un agente OpenCode por run.",
+        description="Orquestador on-premise de pentesting autorizado. Un agente por run: Claude Code, OpenCode, Codex CLI o Cursor Agent.",
     )
     parser.add_argument("--config", default="", help="ruta a aegis.yaml")
     sub = parser.add_subparsers(dest="cmd", required=True)
 
-    run_p = sub.add_parser("run", help="crear sandbox, lanzar OpenCode, persistir out/, destruir contenedor")
+    run_p = sub.add_parser("run", help="crear sandbox, lanzar el agente, persistir out/, destruir contenedor")
     run_p.add_argument("--target", default="", help="IPv4/IPv6, IP:puerto, CIDR, URL, CSV o archivo")
     run_p.add_argument(
         "--resume",
@@ -81,6 +81,20 @@ def main(argv: list[str] | None = None) -> int:
         "--no-persist",
         action="store_true",
         help="dejar que el agente pare cuando crea que terminó; por defecto insiste hasta el timeout o hasta que lo pares",
+    )
+    concien = run_p.add_mutually_exclusive_group()
+    concien.add_argument(
+        "--sin-conciencia",
+        dest="conciencia",
+        action="store_false",
+        default=None,
+        help="sin revisiones de la conciencia (ni avisos, ni cortes, ni pausas por atasco)",
+    )
+    concien.add_argument(
+        "--con-conciencia",
+        dest="conciencia",
+        action="store_true",
+        help="con conciencia (por defecto; al retomar se mantiene la del run original)",
     )
     run_p.add_argument("--image", default="", help="sobrescribe la imagen Docker")
     run_p.add_argument(
@@ -165,7 +179,7 @@ def main(argv: list[str] | None = None) -> int:
     rename_p.add_argument("title", nargs=argparse.REMAINDER, help="nombre visible, ej. Lab-01")
 
     sub.add_parser("list", help="listar runs persistidos")
-    sub.add_parser("doctor", help="comprobar Docker, imagen, OpenCode y OAuth")
+    sub.add_parser("doctor", help="comprobar Docker, imagen, harnesses y sus sesiones")
 
     auth_p = sub.add_parser("auth", help="login OAuth de OpenCode en el HOST (suscripciones)")
     auth_sub = auth_p.add_subparsers(dest="auth_cmd")
@@ -214,6 +228,7 @@ def main(argv: list[str] | None = None) -> int:
             smoke=args.smoke,
             harness=args.harness,
             persist=not args.no_persist,
+            conciencia=args.conciencia,
             backup_harness=args.backup_harness,
             backup_model=args.backup_model,
             resume=args.resume,

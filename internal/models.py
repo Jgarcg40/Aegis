@@ -135,7 +135,9 @@ def _display_endpoint(endpoint: str, provider: str) -> str:
     if not ep:
         return ""
     if provider in {"ollama", "vllm"}:
-        return urlparse(ep).netloc
+        u = urlparse(ep)
+        # Solo se quita http://; un https:// se guarda tal cual (si no, se rebajaba a http)
+        return f"https://{u.netloc}" if u.scheme == "https" else u.netloc
     return ep
 
 

@@ -4,6 +4,7 @@ from __future__ import annotations
 import ipaddress
 import json
 import os
+import re
 import shutil
 import subprocess
 import tempfile
@@ -28,6 +29,17 @@ class SshJump:
     user: str
     password: str
     socks: bool = False
+
+
+# Usuario SSH: sin espacios ni caracteres de control, y sin «-» delante (ssh lo leería como una
+# opción: -oProxyCommand=… ejecutaría comandos). Vale DOMINIO\usuario y usuario@dominio.
+_USUARIO = re.compile(r"[^\s\-\x00-\x1f\x7f][^\s\x00-\x1f\x7f]{0,127}")
+
+
+def check_user(user: str) -> str:
+    if not _USUARIO.fullmatch(user or ""):
+        raise SshJumpError("SSH usuario no válido: sin espacios y sin «-» delante")
+    return user
 
 
 def ssh_dest(user: str, host: str) -> str:
@@ -113,6 +125,7 @@ def resolve_ssh_launch(
         host = parse_ssh_host(host_raw)
         if not user or not password:
             raise SshJumpError("SSH necesita usuario y contraseña")
+        check_user(user)
         spec = (target_spec or "").strip()
         if not spec:
             spec = host
@@ -137,6 +150,8 @@ def resolve_ssh_launch(
 def probe_ssh(host: str, user: str, password: str, *, port: int = SSH_PORT, timeout: int = 12) -> None:
     if not shutil.which("ssh"):
         raise SshJumpError("no está ssh en el host; no se puede comprobar el salto")
+    check_user(user)
+    host = parse_ssh_host(host)
     with tempfile.TemporaryDirectory(prefix="aegis-ssh-") as td:
         ask = Path(td) / "ask"
         ask.write_text('#!/bin/sh\nprintf \'%s\\n\' "$AEGIS_SSH_PASS"\n', encoding="utf-8")
@@ -166,7 +181,10 @@ def probe_ssh(host: str, user: str, password: str, *, port: int = SSH_PORT, time
                     f"ConnectTimeout={max(3, timeout - 2)}",
                     "-p",
                     str(port),
-                    ssh_dest(user, host),
+                    "-l",
+                    user,
+                    "--",
+                    host,
                     "true",
                 ],
                 env=env,

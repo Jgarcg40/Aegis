@@ -8,11 +8,11 @@ El proyecto está en desarrollo. Se usan cuatro harnesses:  **Claude Code**,  **
 
 > Destinado a investigación y auditorías en sistemas propios o expresamente autorizados. El alcance debe cubrir las actividades realizadas y respetar las condiciones de los laboratorios y proveedores utilizados. Los resultados requieren revisión humana.
 
-![Consola de un run del laboratorio propio](docs/screenshots/operar-consola.png)
+![Consola de un run del laboratorio propio](docs/screenshots/operar-consola.jpg)
 
-*Operar, pestaña Consola, en una ejecución de laboratorio propio. La banda Misión resume tiempo, tokens, cuentas, hipótesis, hallazgos, comandos, conciencia y severidad. La consola muestra al agente comprobando sus fichas antes de cerrar. Los contadores no constituyen por sí solos una evaluación de precisión o cobertura.*
+*Operar, pestaña Consola, en una ejecución de laboratorio propio. La banda Misión resume tiempo, cuentas, hipótesis, hallazgos, comandos, conciencia y severidad. La consola muestra al agente comprobando sus fichas antes de cerrar. Los contadores no constituyen por sí solos una evaluación de precisión o cobertura.*
 
-![Archivos y evidencias de un run del laboratorio propio](docs/screenshots/hero.png)
+![Archivos y evidencias de un run del laboratorio propio](docs/screenshots/hero.jpg)
 
 *Misma ejecución: pestaña Archivos. Estado, evidencias e informe quedan en disco para revisión humana.*
 
@@ -120,7 +120,7 @@ En las pruebas se han usado Claude Opus 5.5, Opus 4.8, Sonnet 4.6 y Haiku 4.5, G
 
 Las cuentas, credenciales de API y endpoints se gestionan en **Modelos**. La compatibilidad efectiva depende del modelo, el cliente, la modalidad de acceso, la versión y las condiciones del proveedor. Aegis no incluye una suscripción a servicios de modelos.
 
-![Cuentas e integraciones en la página Modelos](docs/screenshots/modelos.png)
+![Cuentas e integraciones en la página Modelos](docs/screenshots/modelos.jpg)
 
 *Harnesses (Codex CLI, Claude Code, OpenCode, Cursor Agent) y proveedores activados. La presencia de un modelo en el catálogo no implica que esa combinación esté probada.*
 
@@ -281,9 +281,9 @@ sudo rm -rf /var/lib/docker /var/lib/containerd /etc/docker
 | **Modelos**   | Cuentas e integraciones disponibles.                                                               |
 
 
-![Formulario de lanzamiento](docs/screenshots/lanzar.png)
+![Formulario de lanzamiento](docs/screenshots/lanzar.jpg)
 
-*Lanzar: clonar un run previo, target, título, modo, harness y modelo de respaldo. Más abajo están timeout, persistencia, conciencia, nota, anexos, contrato CTF y SSH. El botón es Lanzar / Encolar.*
+*Lanzar: partir de un run anterior, objetivo, título, modo, harness, modelo y modelo de respaldo. Más abajo están timeout, persistencia, conciencia, nota, anexos, contrato CTF y SSH. El botón es Lanzar / Encolar.*
 
 ### Alcance y modalidades
 
@@ -325,15 +325,15 @@ En un run vivo: **Pausar**, **Cancelar** (pasa a Finalizando), **Steer** y **Con
 
 El informe de cierre aparece cuando termina el run. Un panel aún vacío durante la ejecución no implica necesariamente que haya fallado su generación.
 
-![Inventario de red del mismo run](docs/screenshots/comandos.png)
+![Inventario de red de un run del laboratorio propio](docs/screenshots/comandos.jpg)
 
 *Pestaña Red: mapa, destinos y puertos observados en una ejecución de laboratorio propio. Las consultas web sueltas a internet (descargas, versiones) se indican aparte, sin alarma; «fuera de scope» se reserva para lo que sale del alcance.*
 
 ### Historial y borrado múltiple
 
-El historial permite buscar, abrir, renombrar y clonar una configuración. Clonar prepara el formulario en Lanzar; no inicia por sí solo otro run. Las columnas incluyen modo, **tipo** (CTF o auditoría), modelo, target y findings.
+El historial permite buscar, abrir, renombrar y clonar una configuración. Clonar prepara el formulario en Lanzar; no inicia por sí solo otro run. Las columnas incluyen modo, **tipo** (CTF o auditoría), modelo, objetivo y hallazgos.
 
-![Historial de ejecuciones del laboratorio propio](docs/screenshots/historial.png)
+![Historial de ejecuciones del laboratorio propio](docs/screenshots/historial.jpg)
 
 *Lista filtrada a ejecuciones de laboratorio propio. La búsqueda cubre título, id, target, modo, modelo y estado.*
 

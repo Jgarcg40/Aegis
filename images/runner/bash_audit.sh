@@ -15,15 +15,23 @@ _aegis_json() {
   s=${s//$'\n'/\\n}
   s=${s//$'\r'/\\r}
   s=${s//$'\t'/\\t}
-  s=${s//[$'\x00'-$'\x1f']/}  # resto de bytes de control: JSON inválido si no se quitan
+  s=${s//[$'\x01'-$'\x1f']/}  # resto de bytes de control: JSON inválido si no se quitan
   _AEGIS_J="\"$s\""
 }
+
+# Asignación de una sola palabra sin $( ni `: u="$1", code=${out%% *}. Dentro de un bucle
+# del agente son miles de líneas que no dicen nada (un run dejó 180k y 20 MB).
+_AEGIS_ASIG='^[A-Za-z_][A-Za-z0-9_]*=("[^"`]*"|'"'"'[^'"'"']*'"'"'|\$\{[^}`]*\}|\$[A-Za-z0-9_@*#?]+|[^[:space:]"'"'"'`$]+)*$'
 
 _aegis_audit() {
   local cmd=${BASH_COMMAND:-}
   case "$cmd" in
     ""|_aegis_audit*|_aegis_json*|return*|trap*) return 0 ;;
+    "[ "*|"[[ "*) return 0 ;;
   esac
+  if [[ $cmd != *'$('* && $cmd =~ $_AEGIS_ASIG ]]; then
+    return 0
+  fi
   local ts argv cwd
   printf -v ts '%(%Y-%m-%dT%H:%M:%SZ)T' -1
   _aegis_json "$cmd"; argv=$_AEGIS_J

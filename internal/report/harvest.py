@@ -574,7 +574,7 @@ def close_and_report(
         try:
             from internal.engage import refresh_state
 
-            refresh_state(out_dir, sidecars=False)
+            refresh_state(out_dir, sidecars=False, final=True)
         except Exception:
             pass
     # ctf_complete lee loot antes de que el sidecar meta flags → 1/2 en UI.
@@ -622,5 +622,12 @@ def close_and_report(
 
         with locked_state(out_dir / "engagement.json", sidecars=False) as st:
             settle_hypotheses(st)
+    except Exception:
+        pass
+    # STATE.md desde el engagement.json final: el cierre escribe sin sidecars.
+    try:
+        from internal.engage import load, render_md
+
+        render_md(load(out_dir / "engagement.json"), out_dir / "STATE.md")
     except Exception:
         pass

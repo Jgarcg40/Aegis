@@ -3,6 +3,7 @@ import { loadRuns, navActive, paintTopbar, refreshHeader, render, runsFresh } fr
 import { canContinue, canDeleteRun, canResume, ctfChip, deleteRuns, fmtRunWhen, isCtf, noteMark, operatorNote, reasonLabel, resumeEndedRun, sshChip, sshLabel } from "./runinfo.js";
 import { loadingBox } from "./rundetail.js";
 import { miniMarkdown, openModal, renameRun } from "./modals.js";
+import { reportView } from "./tabs-core.js";
 
 export let _rowMenuClose = null;
 // Al cambiar de vista o abrir un diálogo, el menú de fila (que vive en <body>) se cierra
@@ -15,9 +16,15 @@ export function rowMenu(items, opts) {
   const list = (items || []).filter(Boolean);
   const label = opts.label || "";
   const wrap = el("div", { class: "rowmenu" });
-  const btn = el("button", { class: "btn ghost small rowmenu-btn" + (label ? " icon" : ""), title: opts.title || label || "Más acciones", "aria-haspopup": "true", "aria-expanded": "false" });
-  if (label) btn.innerHTML = (opts.icon || "") + `<span>${label}</span>`;
-  else btn.textContent = "···";
+  const btn = el("button", { type: "button", class: "btn ghost small rowmenu-btn" + (label ? " icon" : ""), title: opts.title || label || "Más acciones", "aria-haspopup": "true", "aria-expanded": "false" });
+  if (label) {
+    if (opts.icon && Object.values(ICON).includes(opts.icon)) {
+      btn.insertAdjacentHTML("beforeend", opts.icon);
+    }
+    btn.appendChild(el("span", {}, label));
+  } else {
+    btn.textContent = "···";
+  }
   const pop = el("div", { class: "rowmenu-pop hidden", role: "menu" });
   const place = () => {
     const r = btn.getBoundingClientRect();
@@ -48,7 +55,7 @@ export function rowMenu(items, opts) {
   const onKey = (e) => { if (e.key === "Escape") { close(); btn.focus(); } };
   const onMove = () => { if (!wrap.isConnected) { close(); return; } place(); };
   for (const it of list) {
-    pop.appendChild(el("button", { class: "rowmenu-item" + (it.danger ? " danger" : ""), role: "menuitem", onclick: (e) => { e.stopPropagation(); close(); it.onClick(e); } }, it.label));
+    pop.appendChild(el("button", { type: "button", class: "rowmenu-item" + (it.danger ? " danger" : ""), role: "menuitem", onclick: (e) => { e.stopPropagation(); close(); it.onClick(e); } }, it.label));
   }
   btn.addEventListener("click", (e) => {
     e.stopPropagation();
@@ -77,12 +84,12 @@ export async function renderHistorial(view, gen) {
   if (gen && state.renderGen !== gen) return;
   const listOf = () => (Array.isArray(state.runs) ? state.runs : runs);
   view.innerHTML = "";
-  view.appendChild(el("div", { class: "page-head" }, el("h1", {}, "Historial"), el("p", { class: "sub" }, "Todos los engagements. Haz clic en un run para abrir su detalle.")));
-  const search = el("input", { type: "text", "aria-label": "Buscar runs", placeholder: "buscar: título, id, target, modo, modelo, estado…" });
+  view.appendChild(el("div", { class: "page-head" }, el("div", {}, el("h1", {}, "Historial"), el("p", { class: "sub" }, "Todos los engagements. Haz clic en un run para abrir su detalle."))));
+  const search = el("input", { type: "text", "aria-label": "Buscar runs", placeholder: "Buscar por título, id, objetivo, modo, modelo o estado…" });
   const count = el("span", { class: "toolbar-count muted" }, "");
-  const clearBtn = el("button", { class: "btn ghost small hidden", title: "Limpiar búsqueda", onclick: () => { search.value = ""; draw(); search.focus(); } }, "Limpiar");
-  const pickBtn = el("button", { class: "btn ghost small", title: "Elegir varios runs para borrar" }, "Seleccionar");
-  const bulkBtn = el("button", { class: "btn small danger icon hidden", html: ICON.trash + "<span>Borrar</span>" });
+  const clearBtn = el("button", { type: "button", class: "btn ghost small hidden", title: "Limpiar búsqueda", onclick: () => { search.value = ""; draw(); search.focus(); } }, "Limpiar");
+  const pickBtn = el("button", { type: "button", class: "btn ghost small", title: "Elegir varios runs para borrar" }, "Seleccionar");
+  const bulkBtn = el("button", { type: "button", class: "btn small danger icon hidden", html: ICON.trash + "<span>Borrar</span>" });
   view.appendChild(el("div", { class: "toolbar" }, search, clearBtn, count, el("div", { class: "toolbar-end" }, pickBtn, bulkBtn)));
   const container = el("div", { class: "table-wrap" });
   view.appendChild(container);
@@ -132,7 +139,7 @@ export async function renderHistorial(view, gen) {
     container.innerHTML = "";
     if (!filtered.length) { container.appendChild(el("div", { class: "empty" }, "Sin resultados.")); return; }
     const pickable = deletable(filtered);
-    const heads = ["Run", "Fecha", "Estado", "Modo", "Tipo", "Modelo", "Target", "Findings", ""].map((h) => el("th", {}, h));
+    const heads = ["Run", "Fecha", "Estado", "Modo", "Tipo", "Modelo", "Objetivo", "Hallazgos", ""].map((h) => el("th", {}, h));
     if (picking) {
       const allBox = el("input", { type: "checkbox", "aria-label": "Seleccionar todos los visibles" });
       allBox.checked = pickable.length > 0 && pickable.every((r) => selected.has(r.run_id));
@@ -149,7 +156,13 @@ export async function renderHistorial(view, gen) {
     const tb = el("tbody", {});
     for (const r of filtered) {
       const s = r._stats || {};
-      const fsum = `P${s.findings_proven || 0}/S${s.findings_suspected || 0}`;
+      const fp = Number(s.findings_proven || 0);
+      const fs = Number(s.findings_suspected || 0);
+      const fsumTitle = `${fp} ${fp === 1 ? "demostrado" : "demostrados"} · ${fs} ${fs === 1 ? "sospechoso" : "sospechosos"}`;
+      const fsum = el("span", { class: "fsum", title: fsumTitle },
+        el("span", { class: "fsum-p" + (fp ? "" : " zero") }, String(fp)),
+        el("span", { class: "fsum-s" + (fs ? "" : " zero") }, String(fs)),
+      );
       const targets = (r.targets || []).map(targetStr).join(", ");
       const prompt = noteMark(operatorNote(r));
       const est = r.reason || r.status || "";
@@ -184,7 +197,7 @@ export async function renderHistorial(view, gen) {
         el("td", {}, r.mode || ""),
         el("td", { class: "cell-tipo" },
           el("div", { class: "tipo-stack" },
-            isCtf(r) ? ctfChip(r, { compact: true }) : el("span", { class: "tipo-audit" }, "auditoría"),
+            isCtf(r) ? ctfChip(r, { compact: true }) : el("span", { class: "chip" }, "auditoría"),
             sshChip(r, { compact: true }),
           ),
         ),
@@ -196,7 +209,7 @@ export async function renderHistorial(view, gen) {
         el("td", {}, fsum),
         el("td", { class: "row-actions", onclick: (e) => e.stopPropagation() },
           prompt || "",
-          el("button", { class: "btn ghost small", onclick: () => openReport(r.run_id) }, "Informe"),
+          el("button", { type: "button", class: "btn quiet small", onclick: () => openReport(r.run_id) }, "Informe"),
           rowMenu([
             { label: "Renombrar", onClick: async () => { const next = await renameRun(r.run_id, r.title || ""); if (next !== null) { r.title = next; draw(); refreshHeader(); } } },
             canContinue(r) ? { label: "Continuar", onClick: async () => { try { await api.post(`/api/runs/${r.run_id}/unpause`); toast("Run reanudado", "ok"); await refreshHeader(); await renderHistorial($("#view")); } catch (err) { toast(err.message, "err"); } } } : null,
@@ -219,19 +232,25 @@ export async function renderHistorial(view, gen) {
 export function openRun(runId, opts) {
   opts = opts || {};
   const tab = opts.tab || null;
-  if (!opts.fromRoute) { const h = "#/run/" + encodeURIComponent(runId) + (tab ? "/" + tab : ""); if (location.hash !== h) history.pushState(null, "", h); }
+  if (!opts.fromRoute) {
+    state._runBack = opts.from || (state.view === "historial" ? "historial" : "operar");
+    const h = "#/run/" + encodeURIComponent(runId) + (tab ? "/" + tab : "");
+    if (location.hash !== h) history.pushState(null, "", h);
+  } else if (!state._runBack) {
+    state._runBack = (state.liveId && state.liveId === runId) ? "operar" : "historial";
+  }
   state.view = "operar";
   state.viewRun = runId;
   state.routeTab = tab;
   state._runLabel = "";
-  navActive("operar");
+  navActive(state._runBack === "historial" ? "historial" : "operar");
   paintTopbar();
   closeStreams();
   render();
 }
 
 export function reportHtmlDoc(runId, md) {
-  const body = miniMarkdown(md);
+  const body = miniMarkdown(md, { plain: true });
   const css = [
     ":root{color-scheme:light}",
     "*{box-sizing:border-box}",
@@ -258,7 +277,6 @@ export function reportHtmlDoc(runId, md) {
     + `<title>Aegis · Informe ${esc(runId)}</title><style>${css}</style></head>`
     + "<body><div class=\"sheet\"><div class=\"bar\">"
     + `<span class="who">Aegis</span><span class="rid">${esc(runId)}</span>`
-    + "<button onclick=\"window.print()\">Imprimir / Guardar PDF</button>"
     + `</div><main>${body}</main></div></body></html>`;
 }
 
@@ -275,38 +293,41 @@ export function _downloadBlob(text, mime, filename) {
   document.body.appendChild(a); a.click(); a.remove();
   setTimeout(() => URL.revokeObjectURL(url), 5000);
 }
+async function _downloadEndpoint(url, filename, okMsg, errMsg, loadingMsg) {
+  if (loadingMsg) toast(loadingMsg);
+  try {
+    const r = await pedir(url, { headers: authHeaders() });
+    if (!r.ok) {
+      const j = await r.json().catch(() => ({}));
+      toast(j.error || errMsg, "err");
+      return;
+    }
+    const blob = await r.blob();
+    const obj = URL.createObjectURL(blob);
+    const a = el("a", { href: obj, download: filename });
+    document.body.appendChild(a); a.click(); a.remove();
+    setTimeout(() => URL.revokeObjectURL(obj), 5000);
+    toast(okMsg, "ok");
+  } catch { toast(errMsg, "err"); }
+}
 export async function downloadReport(runId) {
-  const md = await _fetchReportMd(runId);
-  if (md === null) { toast("No se pudo cargar el informe", "err"); return; }
-  if (!md.trim()) { toast("Sin informe todavía", "err"); return; }
-  _downloadBlob(reportHtmlDoc(runId, md), "text/html;charset=utf-8", `aegis-${runId}-informe.html`);
-  toast("Informe HTML exportado", "ok");
+  return _downloadEndpoint(`/api/runs/${runId}/report.html`, `aegis-${runId}-informe.html`, "Informe HTML exportado", "No se pudo exportar HTML");
 }
 export async function downloadReportMd(runId) {
-  const md = await _fetchReportMd(runId);
-  if (md === null) { toast("No se pudo cargar el informe", "err"); return; }
-  if (!md.trim()) { toast("Sin informe todavía", "err"); return; }
-  _downloadBlob(md, "text/markdown;charset=utf-8", `aegis-${runId}-informe.md`);
-  toast("Markdown exportado", "ok");
+  return _downloadEndpoint(`/api/runs/${runId}/report.md`, `aegis-${runId}-informe.md`, "Markdown exportado", "No se pudo exportar Markdown");
 }
 export async function downloadPdf(runId) {
-  toast("Generando PDF…");
-  try {
-    const r = await pedir(`/api/runs/${runId}/report.pdf`, { headers: authHeaders() });
-    if (!r.ok) { const j = await r.json().catch(() => ({})); toast(j.error || "No se pudo generar el PDF", "err"); return; }
-    const blob = await r.blob();
-    const url = URL.createObjectURL(blob);
-    const a = el("a", { href: url, download: `aegis-${runId}-informe.pdf` });
-    document.body.appendChild(a); a.click(); a.remove();
-    setTimeout(() => URL.revokeObjectURL(url), 5000);
-    toast("PDF descargado", "ok");
-  } catch { toast("No se pudo generar el PDF", "err"); }
+  return _downloadEndpoint(`/api/runs/${runId}/report.pdf`, `aegis-${runId}-informe.pdf`, "PDF descargado", "No se pudo generar el PDF", "Generando PDF…");
+}
+export async function downloadReportZip(runId) {
+  return _downloadEndpoint(`/api/runs/${runId}/report.zip`, `aegis-${runId}-paquete.zip`, "Paquete reproducible (.zip) descargado", "No se pudo generar el paquete ZIP", "Empaquetando informe y evidencias…");
 }
 export function exportMenu(runId) {
   return rowMenu([
+    { label: "Paquete reproducible (.zip)", onClick: () => downloadReportZip(runId) },
     { label: "PDF", onClick: () => downloadPdf(runId) },
-    { label: "Markdown (.md)", onClick: () => downloadReportMd(runId) },
     { label: "HTML", onClick: () => downloadReport(runId) },
+    { label: "Markdown (.md)", onClick: () => downloadReportMd(runId) },
   ], { label: "Exportar", icon: ICON.download, title: "Exportar informe" });
 }
 export function attachExport(reportEl, runId) {
@@ -318,8 +339,7 @@ export function attachExport(reportEl, runId) {
 
 export async function openReport(runId) {
   const rep = await api.get(`/api/runs/${runId}/report`).catch(() => ({ markdown: "" }));
-  const body = el("div", { class: "report" });
-  if (rep.markdown) { body.innerHTML = miniMarkdown(rep.markdown); attachExport(body, runId); }
-  else body.appendChild(el("div", { class: "empty" }, "Sin informe todavía."));
-  openModal(`Informe · ${runId}`, body);
+  if (!rep.markdown) { openModal(`Informe · ${runId}`, el("div", { class: "empty" }, "Todavía no hay informe.")); return; }
+  const view = reportView(rep.markdown, runId, { modal: true });
+  openModal(`Informe · ${runId}`, view.node, view.destroy, { wide: true, flush: true });
 }

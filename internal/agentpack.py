@@ -229,6 +229,7 @@ def write_agent_pack(
     here = Path(__file__).resolve().parent
     shutil.copy2(here / "flagspec.py", bin_dir / "flagspec.py")
     shutil.copy2(here / "identities.py", bin_dir / "identities.py")
+    shutil.copy2(here / "escritura.py", bin_dir / "escritura.py")
     shutil.copy2(here / "sessioncap.py", bin_dir / "aegis_sessioncap.py")
     names = [
         "aegis-state",

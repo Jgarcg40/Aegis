@@ -678,7 +678,7 @@ class Sidecar:
             if normalized.get("duplicate_of"):
                 continue
             normalized = coerce_flag_finding(normalized)
-            if str(normalized.get("status") or "").lower() in {"discarded", "void"}:
+            if str(normalized.get("status") or "").lower() in _ESTADOS_CERRADOS:
                 continue
             is_flag = str(normalized.get("kind") or "").lower() == "flag"
             if not is_flag:
@@ -825,8 +825,20 @@ class Sidecar:
             if isinstance(eng, dict) and isinstance(eng.get("_jobs"), dict):
                 snap["jobs"] = eng["_jobs"]
             if isinstance(eng, dict):
-                n = max(len(eng.get("cmd_log") or []), len(eng.get("tried") or []))
+                n = max(
+                    int(eng.get("commands_total") or 0),
+                    len(eng.get("cmd_log") or []),
+                    len(eng.get("tried") or []),
+                )
                 snap["commands_count"] = max(int(snap.get("commands_count") or 0), n)
+                # Con Cursor/Codex el audit solo ve el arranque del harness: el último es el de la consola.
+                log = eng.get("cmd_log") or []
+                ingest = eng.get("_ingest") if isinstance(eng.get("_ingest"), dict) else {}
+                if ingest.get("cmds_src") == "console" and isinstance(log, list) and log and isinstance(log[-1], dict):
+                    last = str(log[-1].get("argv") or "")[:240]
+                    if last:
+                        snap["last_command"] = last
+                        self.stats.last_command = last
         except (OSError, json.JSONDecodeError):
             pass
         escribir(self.stats_path, json.dumps(snap, indent=2, ensure_ascii=False) + "\n")
@@ -1043,26 +1055,40 @@ def infer_severity(out: dict) -> str:
 # Rutas de evidencia del contenedor (/run/aegis/out/…) → out_dir del host.
 # Una ruta absoluta haría que `out_dir / p` ignore out_dir (pathlib).
 _CONTAINER_OUT_MARKER = "run/aegis/out/"
+_EV_TRAILING_COMMENT_RE = re.compile(r"\s+(?:\([^)]*\)|[—–]\s+.*)$")
+
+
+def _evidence_variants(rel: str) -> list[str]:
+    """Devuelve la ruta literal primero y, si trae comentario final (ej. 'ruta (nota)'), su versión limpia."""
+    raw = str(rel or "").strip()
+    if not raw:
+        return []
+    out = [raw]
+    cleaned = _EV_TRAILING_COMMENT_RE.sub("", raw).strip().strip("`'\"")
+    if cleaned and cleaned != raw:
+        out.append(cleaned)
+    return out
 
 
 def _evidence_paths(rel: str, out_dir: Path, findings_dir: Path, fid: str = "") -> list[Path]:
     """Candidatas donde puede vivir un archivo de evidencia, host y contenedor."""
-    s = str(rel)
-    p = Path(s)
-    cands: list[Path] = [p]
-    if not p.is_absolute():
-        cands += [out_dir / p, findings_dir / p]
-    idx = s.find(_CONTAINER_OUT_MARKER)
-    if idx != -1:
-        tail = s[idx + len(_CONTAINER_OUT_MARKER):].lstrip("/")
-        if tail:
-            cands += [out_dir / tail, findings_dir / tail]
-    if p.name:
-        cands.append(out_dir / "evidence" / p.name)
-        cands.append(out_dir / "loot" / p.name)
-        stem = (fid or "").strip()
-        if stem:
-            cands.append(findings_dir / stem / p.name)
+    cands: list[Path] = []
+    stem = (fid or "").strip()
+    for s in _evidence_variants(rel):
+        p = Path(s)
+        cands.append(p)
+        if not p.is_absolute():
+            cands += [out_dir / p, findings_dir / p]
+        idx = s.find(_CONTAINER_OUT_MARKER)
+        if idx != -1:
+            tail = s[idx + len(_CONTAINER_OUT_MARKER):].lstrip("/")
+            if tail:
+                cands += [out_dir / tail, findings_dir / tail]
+        if p.name:
+            cands.append(out_dir / "evidence" / p.name)
+            cands.append(out_dir / "loot" / p.name)
+            if stem:
+                cands.append(findings_dir / stem / p.name)
     return cands
 
 
@@ -1085,6 +1111,9 @@ def resolve_evidence_rel(out_dir: Path, rel: str, fid: str = "") -> str | None:
         except (OSError, ValueError):
             continue
     return None
+
+
+_ESTADOS_CERRADOS = frozenset({"refuted", "discarded", "void"})
 
 
 def normalize_finding(data: dict, findings_dir: Path, mode: str, out_dir: Path) -> dict:
@@ -1205,6 +1234,10 @@ def normalize_finding(data: dict, findings_dir: Path, mode: str, out_dir: Path) 
                 sev = "high"
     if _is_note:
         sev = "info"
+    # refuted/discarded/void los cierra el agente o el comprobador: no se reabren.
+    cerrado = str(data.get("status") or "").strip().lower()
+    if cerrado in _ESTADOS_CERRADOS:
+        status = cerrado
     out["severity"] = sev
     out["status"] = status
     out["evidence"] = evidence

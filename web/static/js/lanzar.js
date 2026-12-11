@@ -16,9 +16,9 @@ export async function renderLanzar(view, gen) {
   if (gen && state.renderGen !== gen) return;
   view.innerHTML = "";
   view.appendChild(el("div", { class: "page-head" },
-    el("div", {}, el("h1", {}, "Lanzar engagement"), el("p", { class: "sub" }, "Un solo agente por run. Si hay un run vivo, este entra en cola (FIFO). Al lanzar, confirmas que el engagement está autorizado contra los targets declarados.")),
+    el("div", {}, el("h1", {}, "Lanzar engagement"), el("p", { class: "sub" }, "Un solo agente por run. Si hay un run vivo, este entra en cola (FIFO). Al lanzar, confirmas que el engagement está autorizado contra los objetivos declarados.")),
   ));
-  const cloneSel = el("select", { id: "f-clone-run", class: "clone-sel" });
+  const cloneSel = el("select", { id: "f-clone-run", class: "clone-sel", "aria-label": "Run anterior para clonar" });
   const list = Array.isArray(runs) ? runs : [];
   cloneSel.appendChild(el("option", { value: "" }, list.length ? "Elige un run…" : "No hay runs que clonar"));
   for (const r of list) {
@@ -29,27 +29,34 @@ export async function renderLanzar(view, gen) {
     cloneSel.appendChild(el("option", { value: r.run_id }, bits.join(" · ")));
   }
   if (list[0] && list[0].run_id) cloneSel.value = list[0].run_id;
-  const cloneBtn = el("button", { class: "btn icon clone-go", type: "button", html: ICON.copy + "<span>Clonar este run</span>" });
+  const cloneBtn = el("button", { class: "btn ghost icon clone-go", type: "button", html: ICON.copy + "<span>Clonar</span>" });
   if (!list.length) cloneBtn.setAttribute("disabled", "");
   view.appendChild(el("div", { class: "clone-bar" },
     el("div", { class: "clone-copy" },
-      el("div", { class: "clone-title" }, "Clonar un run"),
-      el("p", { class: "clone-sub" }, "Copia target, modelo, modo, nota y CTF al formulario. No lanza nada."),
+      el("div", { class: "clone-title" }, "Partir de un run anterior"),
+      el("p", { class: "clone-sub" }, "Copia objetivo, modelo, modo, nota y CTF al formulario. No lanza nada."),
     ),
     cloneSel,
     cloneBtn,
   ));
 
-  const form = el("div", { class: "form" });
+  const form = el("div", { class: "form launch-form" });
+  const sec = (id, title, sub, ...children) => el("section", { class: "form-sec", "data-sec": id },
+    el("div", { class: "form-sec-head" },
+      el("h2", { class: "form-sec-title" }, title),
+      el("p", { class: "form-sec-sub" }, sub),
+    ),
+    el("div", { class: "form-sec-body" }, ...children),
+  );
 
   const targetHint = el("span", { class: "hint" }, "IPv4/IPv6, IP:puerto, CIDR, URL http(s), CSV o ruta a un archivo con la lista. Obligatorio: tiene que haber una IP.");
-  form.appendChild(el("div", { class: "field" }, el("label", {}, "Target"),
+  const targetField = el("div", { class: "field" }, el("label", {}, "Objetivo"),
     el("input", { type: "text", id: "f-target", placeholder: "10.0.8.10 · IP:puerto · CIDR · URL · lista CSV" }),
-    targetHint));
+    targetHint);
 
-  form.appendChild(el("div", { class: "field" }, el("label", {}, "Título del run"),
+  const titleField = el("div", { class: "field" }, el("label", {}, "Título del run"),
     el("input", { type: "text", id: "f-title", placeholder: "Lab intranet · audit-box…", maxlength: "80" }),
-    el("span", { class: "hint" }, "Nombre del engagement. Se puede cambiar después.")));
+    el("span", { class: "hint" }, "Nombre del engagement. Se puede cambiar después."));
 
   let mode = "full";
   let exploitMgmt = false;
@@ -87,8 +94,8 @@ export async function renderLanzar(view, gen) {
       el("div", { class: "sc-desc" }, MODE_INFO[m].desc));
     segCards[m] = c; seg.appendChild(c);
   }
-  form.appendChild(el("div", { class: "field" }, el("label", {}, "Modo de operación"), seg));
-  form.appendChild(exploitMgmtField);
+  const modeField = el("div", { class: "field" }, el("label", {}, "Modo de operación"), seg);
+  form.appendChild(sec("objetivo", "Objetivo", "Qué se audita y con qué alcance.", targetField, titleField, modeField, exploitMgmtField));
 
   const harnessSel = el("select", { id: "f-harness" });
   const modelSel = el("select", { id: "f-model" });
@@ -96,7 +103,7 @@ export async function renderLanzar(view, gen) {
   const readyHarnesses = () => HARNESS_CHOICES.filter((o) => harnessReady(cat, o.id));
   const fillHarnessOptions = (sel, { includeEmpty } = {}) => {
     sel.innerHTML = "";
-    if (includeEmpty) sel.appendChild(el("option", { value: "" }, "Sin backup — el run no cambia de modelo"));
+    if (includeEmpty) sel.appendChild(el("option", { value: "" }, "Sin respaldo — el run no cambia de modelo"));
     const ready = readyHarnesses();
     if (!ready.length && !includeEmpty) {
       sel.appendChild(el("option", { value: "" }, "(ningún harness en el host — instálalo desde Modelos)"));
@@ -149,21 +156,21 @@ export async function renderLanzar(view, gen) {
     };
     if (h === "codex") {
       const cx = harnesses.codex || {};
-      if (!cx.logged_in) sel.appendChild(el("option", { value: "" }, "(Codex sin login — ve a Modelos)"));
+      if (!cx.logged_in) sel.appendChild(el("option", { value: "" }, "(Codex sin sesión — ve a Modelos)"));
       for (const m of (cx.models || [])) addOpt(sel, m.id, m.label || m.id);
       if (!(cx.models || []).length && cx.logged_in) addOpt(sel, "gpt-5.6-sol", "gpt-5.6-sol");
       return;
     }
     if (h === "cursor") {
       const cu = harnesses.cursor || {};
-      if (!cu.logged_in) sel.appendChild(el("option", { value: "" }, "(Cursor sin login — ve a Modelos)"));
+      if (!cu.logged_in) sel.appendChild(el("option", { value: "" }, "(Cursor sin sesión — ve a Modelos)"));
       for (const m of (cu.models || [])) addOpt(sel, m.id, m.label || m.id);
       if (!(cu.models || []).length && cu.logged_in) sel.appendChild(el("option", { value: "" }, "(sin modelos — pulsa Refrescar catálogo)"));
       return;
     }
     if (h === "claude") {
       const clh = harnesses.claude || {};
-      if (!clh.logged_in) sel.appendChild(el("option", { value: "" }, "(Claude Code sin login — ve a Modelos)"));
+      if (!clh.logged_in) sel.appendChild(el("option", { value: "" }, "(Claude Code sin sesión — ve a Modelos)"));
       for (const m of (clh.models || [])) addOpt(sel, m.id, m.label || m.id);
       if (!(clh.models || []).length && clh.logged_in) {
         addOpt(sel, "claude-opus-4-8", "Opus 4.8");
@@ -179,7 +186,7 @@ export async function renderLanzar(view, gen) {
     }
     for (const g of cat.providers || []) {
       if (!g.models.length || g.access === "logged_out") continue;
-      const tag = g.access === "gateway" ? " · gateway" : g.access === "subscription" ? " · suscripción" : g.access === "api" ? " · API" : g.access === "logged_out" ? " · sin login" : "";
+      const tag = g.access === "gateway" ? " · gateway" : g.access === "subscription" ? " · suscripción" : g.access === "api" ? " · API" : g.access === "logged_out" ? " · sin sesión" : "";
       const og = el("optgroup", { label: g.label + tag });
       for (const m of g.models) addOpt(og, m, m);
       sel.appendChild(og);
@@ -266,18 +273,18 @@ export async function renderLanzar(view, gen) {
   };
   harnessSel.addEventListener("change", setHarnessHint);
   setHarnessHint();
-  form.appendChild(el("div", { class: "field" }, el("label", {}, "Harness (el cerebro que corre en el sandbox)"), harnessSel, harnessHint));
-  form.appendChild(el("div", { class: "field" }, el("label", {}, "Modelo"), modelSel));
-  form.appendChild(endpointField); form.appendChild(modelIdField);
-  form.appendChild(el("div", { class: "backup-box" },
+  const harnessField = el("div", { class: "field" }, el("label", {}, "Harness (el cerebro que corre en el sandbox)"), harnessSel, harnessHint);
+  const modelField = el("div", { class: "field" }, el("label", {}, "Modelo"), modelSel);
+  const backupBox = el("div", { class: "backup-box" },
     el("div", { class: "field" },
       el("label", {}, "Modelo de respaldo"),
       backupHarnessSel,
       backupHint),
     backupModelField,
-  ));
+  );
+  form.appendChild(sec("modelo", "Modelo", "Quién piensa y dónde corre.", harnessField, modelField, endpointField, modelIdField, backupBox));
 
-  form.appendChild(el("div", { class: "field" }, el("label", {}, "Timeout"), el("input", { type: "text", id: "f-timeout", value: "6h" }), el("span", { class: "hint" }, "Ej: 90m, 6h, 2h30m")));
+  const timeoutField = el("div", { class: "field" }, el("label", {}, "Timeout"), el("input", { type: "text", id: "f-timeout", value: "6h" }), el("span", { class: "hint" }, "Ej: 90m, 6h, 2h30m"));
 
   let persist = true;
   const persistToggle = el("div", { class: "toggle on" },
@@ -288,7 +295,6 @@ export async function renderLanzar(view, gen) {
         el("br", {}),
         el("b", {}, "Desactivado: "), "el run termina en cuanto el agente considere que ha acabado.")));
   persistToggle.addEventListener("click", () => { persist = !persist; persistToggle.classList.toggle("on", persist); });
-  form.appendChild(el("div", { class: "ctf-box" }, persistToggle));
 
   // Apagada en todo Aegis (AEGIS_CONSCIENCE=0): el interruptor no tendría efecto
   const concienciaGlobal = !(state.doctor && state.doctor.conciencia_global === false);
@@ -299,17 +305,20 @@ export async function renderLanzar(view, gen) {
       el("div", { class: "tg-desc" },
         concienciaGlobal
           ? [el("b", {}, "Activada (por defecto): "), "un juez revisa el run cada 12–20 min y avisa, corta un bucle o pausa si el agente se atasca. ",
-             el("b", {}, "Desactivada: "), "sin revisiones ni cortes; siguen el timeout, el respaldo, Steer, Abortar y la comprobación de hallazgos. Se puede cambiar con el run en marcha."]
+             el("b", {}, "Desactivada: "), "sin revisiones ni cortes; siguen el timeout, el respaldo, Dirigir, Abortar y la comprobación de hallazgos. Se puede cambiar con el run en marcha."]
           : "Apagada en todo Aegis (AEGIS_CONSCIENCE=0 en el servicio): no se puede activar por run.")));
   conscienceToggle.addEventListener("click", () => {
     if (!concienciaGlobal) return;
     conscience = !conscience;
     conscienceToggle.classList.toggle("on", conscience);
   });
-  form.appendChild(el("div", { class: "ctf-box" }, conscienceToggle));
+  form.appendChild(sec("comportamiento", "Comportamiento", "Límites y supervisión del agente.",
+    timeoutField,
+    el("div", { class: "toggle-group" }, persistToggle, conscienceToggle),
+  ));
 
-  form.appendChild(el("div", { class: "field" }, el("label", {}, "Nota del operador (prevalece sobre el plan)"),
-    noteArea));
+  const noteField = el("div", { class: "field" }, el("label", {}, "Nota del operador (prevalece sobre el plan)"),
+    noteArea);
 
   const INBOX_MAX_FILES = 20;
   const INBOX_MAX_FILE = 150 * 1024 * 1024;
@@ -324,7 +333,7 @@ export async function renderLanzar(view, gen) {
       inboxList.appendChild(el("div", { class: "inbox-row" },
         el("span", { class: "inbox-name", title: f.name }, f.name),
         el("span", { class: "inbox-size" }, fmtBytes(f.size)),
-        el("button", { type: "button", class: "btn ghost small", onclick: () => { anexos = anexos.filter((x) => x !== f); paintInbox(); } }, "Quitar"),
+        el("button", { type: "button", class: "btn quiet small", onclick: () => { anexos = anexos.filter((x) => x !== f); paintInbox(); } }, "Quitar"),
       ));
     }
   };
@@ -353,10 +362,11 @@ export async function renderLanzar(view, gen) {
   drop.addEventListener("dragover", (e) => { e.preventDefault(); drop.classList.add("over"); });
   drop.addEventListener("dragleave", () => drop.classList.remove("over"));
   drop.addEventListener("drop", (e) => { e.preventDefault(); drop.classList.remove("over"); addAnexos(e.dataTransfer && e.dataTransfer.files); });
-  form.appendChild(el("div", { class: "field" },
+  const inboxField = el("div", { class: "field" },
     el("label", {}, "Anexos de este run"),
     drop, fileInput, inboxList, inboxHint,
-  ));
+  );
+  form.appendChild(sec("contexto", "Contexto", "Lo que el agente debe saber antes de empezar.", noteField, inboxField));
 
   let ctf = false;
   let flagCount = 2;
@@ -443,7 +453,7 @@ export async function renderLanzar(view, gen) {
     if (mode === "net") {
       targetHint.textContent = ssh
         ? "CIDR de la VLAN remota. El SSH es el asiento, no sustituye al CIDR."
-        : "En Red el Target tiene que ser un CIDR (10.0.0.0/24). IP suelta no vale.";
+        : "En Red el objetivo tiene que ser un CIDR (10.0.0.0/24). Una IP suelta no vale.";
     } else {
       targetHint.textContent = ssh
         ? "Objetivo. Vacío = la máquina SSH. No pongas el salto otra vez."
@@ -461,16 +471,24 @@ export async function renderLanzar(view, gen) {
     ssh = !ssh;
     syncXor();
   });
-  form.appendChild(el("div", { class: "ctf-box" }, ctfToggle, ctfBody));
-  form.appendChild(el("div", { class: "ctf-box" }, sshToggle, sshBody));
+  form.appendChild(sec("tipo", "Tipo de engagement", "CTF con flags o acceso SSH de partida.",
+    el("div", { class: "toggle-group" },
+      el("div", { class: "ctf-box" }, ctfToggle, ctfBody),
+      el("div", { class: "ctf-box" }, sshToggle, sshBody),
+    ),
+  ));
 
-  const msg = el("div", { class: "mono-small" });
-  const btn = el("button", { class: "btn icon", html: ICON.play + "<span>Lanzar / Encolar</span>" });
+  const msg = el("div", { class: "form-msg", role: "status", "aria-live": "polite" });
+  const say = (text, kind = "err") => {
+    msg.textContent = text;
+    if (text) msg.dataset.kind = kind;
+    else delete msg.dataset.kind;
+  };
+  const btn = el("button", { type: "button", class: "btn icon", html: ICON.play + "<span>Lanzar engagement</span>" });
   btn.addEventListener("click", async () => {
     const v = modelSel.value || "";
     const ollamaPick = v.startsWith("ollama/");
     const vllmPick = v.startsWith("vllm/");
-    const local = ollamaPick || vllmPick;
     const ol = ollamaLocal();
     const body = {
       target: $("#f-target").value, mode, harness: harnessSel.value || "", model: v,
@@ -488,69 +506,70 @@ export async function renderLanzar(view, gen) {
     if (ctf) {
       const same = (sameInput.value || "").trim();
       if (sameFormat && (flagCount !== 2 || same)) {
-        if (!same && flagCount !== 2) { msg.textContent = "indica el formato de las flags (FLAG{}, nombre.txt…)"; return; }
+        if (!same && flagCount !== 2) { say("Indica el formato de las flags (FLAG{}, nombre.txt…)."); return; }
         if (same) body.flags = [same];
       } else {
         body.flags = [...flagList.querySelectorAll(".f-flag")].map((n) => n.value.trim()).filter(Boolean);
         if (body.flags.length && body.flags.length !== flagCount && body.flags.length !== 1) {
-          msg.textContent = `indica ${flagCount} flags o activa el mismo formato para todas`;
+          say(`Indica ${flagCount} flags o activa el mismo formato para todas.`);
           return;
         }
       }
     }
-    if (!body.harness) { msg.textContent = "ningún harness en el host. Instálalo y refresca Modelos."; return; }
-    if (body.harness === "codex" && !v) { msg.textContent = "elige un modelo Codex"; return; }
-    if (body.harness === "claude" && !v) { msg.textContent = "elige un modelo Claude"; return; }
+    if (!body.harness) { say("No hay ningún harness en el host. Instálalo y refresca Modelos."); return; }
+    if (body.harness === "codex" && !v) { say("Elige un modelo Codex."); return; }
+    if (body.harness === "claude" && !v) { say("Elige un modelo Claude."); return; }
     if (body.harness === "opencode" && v && !v.startsWith("ollama/") && !v.startsWith("vllm/")) {
       const prov = v.split("/")[0];
       const pg = (cat.providers || []).find((x) => x.provider === prov) || {};
       const acc = pg.access || "";
       if (acc === "logged_out" || (pg.requires_login && acc !== "subscription" && acc !== "api" && acc !== "gateway")) {
-        msg.textContent = `${pg.label || prov} no está logueado. En Modelos pulsa Login.`;
+        say(`${pg.label || prov} no tiene la sesión iniciada. En Modelos pulsa Iniciar sesión.`);
         return;
       }
     }
     if (body.harness === "claude" && !(harnesses.claude || {}).logged_in) {
-      msg.textContent = (harnesses.claude || {}).expired
-        ? "Claude Code: sesión caducada. En Modelos pulsa Login y termina el flujo (o en el host: claude auth login)."
-        : "Claude Code no está logueado. En Modelos pulsa Login (o en el host: claude auth login).";
+      say((harnesses.claude || {}).expired
+        ? "Claude Code: sesión caducada. En Modelos pulsa Iniciar sesión y termina el flujo (o en el host: claude auth login)."
+        : "Claude Code no tiene la sesión iniciada. En Modelos pulsa Iniciar sesión (o en el host: claude auth login).");
       return;
     }
-    if (body.backup_harness && !body.backup_model) { msg.textContent = "elige el modelo de respaldo o deja Sin backup"; return; }
+    if (body.backup_harness && !body.backup_model) { say("Elige el modelo de respaldo o deja Sin respaldo."); return; }
     if (body.backup_harness === "codex" && !(harnesses.codex || {}).logged_in) {
-      msg.textContent = "El backup Codex no está logueado. Ve a Modelos o elige otro.";
+      say("El respaldo Codex no tiene la sesión iniciada. Ve a Modelos o elige otro.");
       return;
     }
     if (body.backup_harness === "claude" && !(harnesses.claude || {}).logged_in) {
-      msg.textContent = "El backup Claude no está logueado. Ve a Modelos o elige otro.";
+      say("El respaldo Claude no tiene la sesión iniciada. Ve a Modelos o elige otro.");
       return;
     }
     if (body.ctf && (body.ssh_host || body.ssh_user || body.ssh_pass)) {
-      msg.textContent = "SSH y CTF no se mezclan"; return;
+      say("SSH y CTF no se mezclan."); return;
     }
     if (mode === "net" && body.ctf) {
-      msg.textContent = "Red y CTF no se mezclan"; return;
+      say("Red y CTF no se mezclan."); return;
     }
     if (mode === "net" && !String(body.target || "").includes("/")) {
-      msg.textContent = "en Red el Target tiene que ser un CIDR"; return;
+      say("En Red el objetivo tiene que ser un CIDR."); return;
     }
     if (ssh) {
-      if (!body.ssh_host.trim()) { msg.textContent = "SSH host: pon la IP de la máquina"; return; }
-      if (!body.ssh_user.trim() || !body.ssh_pass) { msg.textContent = "SSH necesita usuario y contraseña"; return; }
+      if (!body.ssh_host.trim()) { say("Host SSH: pon la IP de la máquina."); return; }
+      if (!body.ssh_user.trim() || !body.ssh_pass) { say("SSH necesita usuario y contraseña."); return; }
     } else if (!body.target.trim()) {
-      msg.textContent = "target vacío: sin SSH hace falta una IP"; return;
+      say("Objetivo vacío: sin SSH hace falta una IP."); return;
     }
-    if (vllmPick && !body.endpoint.trim()) { msg.textContent = "endpoint requerido para vLLM"; return; }
-    if (ollamaPick && !body.endpoint.trim()) { msg.textContent = "Ollama: guarda IP:puerto en Modelos"; return; }
+    if (vllmPick && !body.endpoint.trim()) { say("Endpoint requerido para vLLM."); return; }
+    if (ollamaPick && !body.endpoint.trim()) { say("Ollama: guarda IP:puerto en Modelos."); return; }
+    say("");
     btn.setAttribute("disabled", "");
     let stagedInbox = "";
     try {
       if (anexos.length) {
-        msg.textContent = "Subiendo anexos…";
+        say("Subiendo anexos…", "info");
         const created = await api.post("/api/inbox", {});
         stagedInbox = created.id;
         for (let i = 0; i < anexos.length; i++) {
-          msg.textContent = `Subiendo anexos… ${i + 1}/${anexos.length}`;
+          say(`Subiendo anexos… ${i + 1}/${anexos.length}`, "info");
           await api.upload(`/api/inbox/${stagedInbox}`, anexos[i], anexos[i].name);
         }
         body.inbox = stagedInbox;
@@ -565,16 +584,16 @@ export async function renderLanzar(view, gen) {
       } else {
         toast("Añadido a la cola", "ok");
         btn.removeAttribute("disabled");
-        msg.textContent = "En cola. Se lanzará al terminar el run vivo.";
+        say("En cola. Se lanzará al terminar el run vivo.", "info");
         refreshHeader({ force: true });
       }
     } catch (e) {
       if (stagedInbox) api.del(`/api/inbox/${stagedInbox}`).catch(() => {});
-      msg.textContent = "Error: " + e.message;
+      say("Error: " + e.message, "err");
       btn.removeAttribute("disabled");
     }
   });
-  form.appendChild(el("div", { style: "display:flex;gap:14px;align-items:center" }, btn, msg));
+  form.appendChild(el("div", { class: "form-submit" }, btn, msg));
 
   // Campos cortos de dos en dos: el botón Lanzar queda mucho más arriba
   const juntar = (a, b) => {
@@ -598,10 +617,10 @@ export async function renderLanzar(view, gen) {
 
   const applyPreset = (p) => {
     if (!p) return;
-    if (p.target) $("#f-target").value = p.target;
-    if (p.title) $("#f-title").value = p.title;
-    if (p.note) $("#f-note").value = p.note;
-    if (p.timeout) $("#f-timeout").value = p.timeout;
+    $("#f-target").value = p.target || "";
+    $("#f-title").value = p.title || "";
+    $("#f-note").value = p.note || "";
+    $("#f-timeout").value = p.timeout || "6h";
     if (p.mode) pickMode(p.mode);
     if (typeof p.conscience === "boolean" && concienciaGlobal) {
       conscience = p.conscience;
@@ -626,15 +645,21 @@ export async function renderLanzar(view, gen) {
       backupHarnessSel.value = p.backup_harness;
       fillBackupModels();
       if (p.backup_model) backupModelSel.value = p.backup_model;
+    } else {
+      backupHarnessSel.value = "";
+      fillBackupModels();
     }
     if (p.ctf && !ctf) { ssh = false; ctf = true; rebuildFlagRows(); }
     if (!p.ctf && ctf) ctf = false;
+    sshPass.value = "";
     if (p.ssh && !p.ctf) {
       ssh = true;
-      if (p.ssh_host) sshHost.value = p.ssh_host;
-      if (p.ssh_user) sshUser.value = p.ssh_user;
-    } else if (!p.ssh && ssh) {
+      sshHost.value = p.ssh_host || "";
+      sshUser.value = p.ssh_user || "";
+    } else {
       ssh = false;
+      sshHost.value = "";
+      sshUser.value = "";
     }
     syncXor();
     if (p.ctf && p.flag_count) {

@@ -5,7 +5,8 @@ import json
 from pathlib import Path
 from typing import Any
 
-from internal.engage import finding_fingerprint, refresh_state
+from internal.engage import finding_fingerprint, refresh_state, render_md
+from internal.escritura import escribir_bajo
 from internal.jobs import host_tick
 
 
@@ -35,6 +36,14 @@ def maybe_recover_claude_auth(out_dir: Path) -> bool:
 
 def tick(out_dir: Path, *, sidecars: bool = True) -> dict[str, Any]:
     if not sidecars:
+        # Cursor/Codex: sin NEXT.md ni PIVOT.md, pero engagement.json y STATE.md al día
+        # durante el turno, que es lo que lee la conciencia.
+        state = refresh_state(out_dir, sidecars=False, describir=False)
+        try:
+            render_md(state, out_dir / "STATE.md")
+        except OSError:
+            pass
+        dedup_findings(out_dir)
         return {}
     maybe_recover_claude_auth(out_dir)
     try:
@@ -68,7 +77,11 @@ def dedup_findings(out_dir: Path) -> int:
                 data["duplicate_of"] = seen[fp]
                 if data.get("kind") == "info" or data.get("severity") == "info":
                     data["status"] = "suspected"
-                path.write_text(json.dumps(data, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
+                try:
+                    escribir_bajo(out_dir, str(path.relative_to(out_dir)),
+                                  json.dumps(data, indent=2, ensure_ascii=False) + "\n")
+                except OSError:
+                    continue
                 n += 1
         else:
             seen[fp] = fid

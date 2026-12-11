@@ -28,31 +28,63 @@ def escribir(path: Path | str, texto: str, *, anadir: bool = False) -> None:
         fh.write(texto)
 
 
-def escribir_bajo(raiz: Path | str, rel: str, texto: str) -> None:
-    """Escribe raiz/rel sin seguir enlaces en ninguna carpeta por debajo de raiz: el contenedor
-    puede cambiar findings/ por un enlace mientras el host escribe dentro."""
+def _abrir_bajo(raiz: Path | str, rel: str, flags: int, *, crear: bool) -> int:
+    """fd de raiz/rel sin seguir enlaces en ninguna carpeta por debajo de raiz: el contenedor
+    puede cambiar findings/ por un enlace mientras el host trabaja dentro."""
     partes = [p for p in Path(rel).parts if p not in ("", ".")]
     if not partes or ".." in partes or Path(rel).is_absolute():
         raise OSError(f"ruta no válida: {rel}")
     fd = os.open(raiz, os.O_RDONLY | os.O_DIRECTORY)
     try:
         for nombre in partes[:-1]:
-            try:
-                os.mkdir(nombre, 0o755, dir_fd=fd)
-            except FileExistsError:
-                pass
+            if crear:
+                try:
+                    os.mkdir(nombre, 0o755, dir_fd=fd)
+                except FileExistsError:
+                    pass
             nuevo = os.open(nombre, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=fd)
             os.close(fd)
             fd = nuevo
-        f = os.open(partes[-1], os.O_WRONLY | os.O_CREAT | os.O_TRUNC | os.O_NOFOLLOW | os.O_NONBLOCK,
-                    0o644, dir_fd=fd)
+        f = os.open(partes[-1], flags | os.O_NOFOLLOW | os.O_NONBLOCK, 0o644, dir_fd=fd)
     finally:
         os.close(fd)
     if not stat.S_ISREG(os.fstat(f).st_mode):
         os.close(f)
         raise OSError(f"{rel} no es un fichero normal")
-    with os.fdopen(f, "w", encoding="utf-8") as fh:
+    return f
+
+
+def escribir_bajo(raiz: Path | str, rel: str, texto: str, *, anadir: bool = False) -> None:
+    """Escribe (o añade al final de) raiz/rel sin seguir enlaces."""
+    flags = os.O_WRONLY | os.O_CREAT | (os.O_APPEND if anadir else os.O_TRUNC)
+    with os.fdopen(_abrir_bajo(raiz, rel, flags, crear=True), "w", encoding="utf-8") as fh:
         fh.write(texto)
+
+
+def leer_bajo(raiz: Path | str, rel: str, limite: int = -1) -> bytes:
+    """Lee raiz/rel sin seguir enlaces: un enlace del contenedor no puede sacar ficheros del host."""
+    with os.fdopen(_abrir_bajo(raiz, rel, os.O_RDONLY, crear=False), "rb") as fh:
+        return fh.read(limite)
+
+
+def leer_estado(raiz: Path | str, cap: int = 64_000) -> str:
+    """STATE.md del run. Si el agente lleva el suyo, render_md deja el automático en
+    STATE.auto.md; cuando ese es más reciente va debajo, para no quedarse con uno viejo."""
+    def uno(nombre: str) -> tuple[str, int]:
+        try:
+            st = os.stat(Path(raiz) / nombre, follow_symlinks=False)
+            return leer_bajo(raiz, nombre, cap).decode("utf-8", errors="replace"), st.st_mtime_ns
+        except OSError:
+            return "", 0
+
+    agente, t_agente = uno("STATE.md")
+    auto, t_auto = uno("STATE.auto.md")
+    if not auto.strip() or t_auto <= t_agente:
+        return agente
+    if not agente.strip():
+        return auto
+    cuerpo = auto.split("\n", 1)[1] if auto.startswith("# ") else auto
+    return agente.rstrip() + "\n\n## Estado automático (más reciente que el del agente)\n\n" + cuerpo.lstrip("\n")
 
 
 def escribir_atomico(path: Path | str, texto: str, *, modo: int = 0o644) -> None:

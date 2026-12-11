@@ -170,10 +170,12 @@ def seed_resume(src: Path, dest: Path) -> dict[str, Any]:
 def write_steer(out_dir: Path, text: str) -> Path:
     """Orden del operador. Si el agente está en turno, corta ya: el entrypoint
     vigila `.conscience-cut` y el persist inyecta STEER.md como obligatorio."""
+    from internal.escritura import escribir
+
     dest = out_dir / "STEER.md"
-    dest.write_text(text.strip() + "\n", encoding="utf-8")
+    escribir(dest, text.strip() + "\n")
     if (out_dir / ".agent-pid").is_file():
-        (out_dir / ".conscience-cut").write_text("steer\n", encoding="utf-8")
+        escribir(out_dir / ".conscience-cut", "steer\n")
     return dest
 
 
@@ -189,5 +191,8 @@ def host_tick(out_dir: Path, *, sidecars: bool = True) -> dict[str, Any]:
     state = run_jobs(out_dir, execute=False, heavy=False, sidecars=sidecars)
     if not sidecars:
         return state
-    write_next(state, out_dir / "NEXT.md")
+    try:
+        write_next(state, out_dir / "NEXT.md")
+    except OSError:
+        pass
     return state

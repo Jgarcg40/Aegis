@@ -1,10 +1,11 @@
 import { $, ICON, VIEW_TITLES, api, cardTarget, cardTitle, closeStreams, el, heroShield, state, toast } from "./lib.js";
-import { ctfChip, paintLiveChip, sshBit, sshChip, statusBadge } from "./runinfo.js";
+import { ctfChip, fmtRunWhen, paintLiveChip, sshBit, sshChip, statusBadge } from "./runinfo.js";
 import { loadingBox, renderRunDetail } from "./rundetail.js";
 import { precargarConsola } from "./console.js";
 import { renderLanzar } from "./lanzar.js";
 import { openReport, openRun, renderHistorial } from "./historial.js";
 import { renderCuentas } from "./cuentas.js";
+import { codeBox } from "./modals.js";
 
 export function navActive(view) {
   for (const b of document.querySelectorAll("#nav button")) b.classList.toggle("active", b.dataset.view === view);
@@ -14,7 +15,9 @@ export function paintTopbar() {
   if (!host) return;
   host.replaceChildren();
   if (state.view === "operar" && state.viewRun) {
-    host.appendChild(el("button", { class: "crumb-link", onclick: () => setView("operar") }, "Operar"));
+    const backView = state._runBack === "historial" ? "historial" : "operar";
+    const backLabel = backView === "historial" ? "Historial" : "Operar";
+    host.appendChild(el("button", { class: "crumb-link", onclick: () => setView(backView) }, backLabel));
     host.appendChild(el("span", { class: "crumb-sep" }, "/"));
     host.appendChild(el("span", { class: "crumb-cur", id: "crumb-run" }, state._runLabel || "Run"));
   } else {
@@ -73,16 +76,10 @@ export async function render() {
   if (state.renderGen === gen) vigilarTitulo(view);
 }
 
-// El título de la barra de arriba repite el de la página: solo se ve cuando ese ya no se ve
-let _tituloIO = null;
-function vigilarTitulo(view) {
+// Mantiene siempre visible el título de sección en #topbar (consistencia en Operar, Lanzar, Historial y Modelos)
+function vigilarTitulo() {
   const bar = $("#topbar");
-  if (!bar) return;
-  if (_tituloIO) _tituloIO.disconnect();
-  const h1 = view.querySelector(":scope > .page-head h1, :scope > .page-head-row h1");
-  if (!h1 || !window.IntersectionObserver) { bar.classList.remove("titulo-oculto"); return; }
-  _tituloIO = new IntersectionObserver(([e]) => bar.classList.toggle("titulo-oculto", e.isIntersecting));
-  _tituloIO.observe(h1);
+  if (bar) bar.classList.remove("titulo-oculto");
 }
 
 export function dropCatalog() { state.catalog = null; state.catalogTs = 0; }
@@ -288,12 +285,18 @@ export async function _refreshHeader(opts) {
   };
   const cx = d.codex || {};
   const cl = d.claude || {};
+  const cu = d.cursor || {};
   mini.appendChild(line(d.image_ok, "Imagen sandbox", d.image_ok ? "lista" : "falta", `Imagen '${d.image || "aegis-runner:latest"}' construida con Docker (make image): SO + herramientas del agente. Si está lista, Docker está activo.`));
   mini.appendChild(line(!!d.opencode, "OpenCode", d.opencode ? "listo" : "falta", "Binario de OpenCode en el host (el harness/cerebro que corre en el sandbox)."));
-  mini.appendChild(line(!!cx.logged_in, "Codex", cx.logged_in ? (cx.auth_mode || "ChatGPT") : (cx.binary ? "sin login" : "ausente"), "Codex CLI en el host (harness). Login: Sign in with ChatGPT. Ausente = no hay binario; instálalo y refresca Modelos."));
-  mini.appendChild(line(!!cl.logged_in, "Claude Code", cl.logged_in ? (cl.auth_mode || "suscripción") : (cl.expired ? "caducado" : (cl.binary ? "sin login" : "ausente")), "Claude Code nativo en el host (harness). Login: claude auth login. «Logueado» si el access vale o el refresh aún sirve (se renueva al lanzar). Caducado = hay que hacer login otra vez."));
-  const cu = d.cursor || {};
-  mini.appendChild(line(!!cu.logged_in, "Cursor", cu.logged_in ? "suscripción" : (cu.binary ? "sin login" : "ausente"), "Cursor Agent en el host. Login de la suscripción en Modelos (agent login)."));
+  mini.appendChild(line(!!cx.logged_in, "Codex", cx.logged_in ? (cx.auth_mode || "ChatGPT") : (cx.binary ? "sin sesión" : "ausente"), "Codex CLI en el host (harness). Inicia sesión con ChatGPT en Modelos. Ausente = no hay binario; instálalo y refresca Modelos."));
+  mini.appendChild(line(!!cl.logged_in, "Claude Code", cl.logged_in ? (cl.auth_mode || "suscripción") : (cl.expired ? "caducado" : (cl.binary ? "sin sesión" : "ausente")), "Claude Code nativo en el host (harness). Inicia sesión en Modelos o con claude auth login. Caducado = hay que iniciar sesión otra vez."));
+  mini.appendChild(line(!!cu.logged_in, "Cursor", cu.logged_in ? "suscripción" : (cu.binary ? "sin sesión" : "ausente"), "Cursor Agent en el host. Inicia sesión con la suscripción en Modelos (agent login)."));
+  const readyCount = [d.image_ok, d.opencode, cx.logged_in, cl.logged_in, cu.logged_in].filter(Boolean).length;
+  const sum = $("#doctor-sum");
+  if (sum) {
+    sum.textContent = `${readyCount}/5 listos`;
+    sum.className = "doctor-sum " + (readyCount === 5 ? "ok" : "warn");
+  }
 
   const warn = $("#warnings");
   warn.innerHTML = "";
@@ -305,28 +308,102 @@ export async function _refreshHeader(opts) {
   if (!(opts && opts.skipSync)) syncOperarFromHeader();
 }
 
+function closeQueuePopover() {
+  if (!state.queueOpen) return;
+  state.queueOpen = false;
+  const w = $("#queue-widget");
+  if (w) {
+    w.classList.remove("open");
+    const head = w.querySelector(".qw-head");
+    if (head) head.setAttribute("aria-expanded", "false");
+  }
+}
+document.addEventListener("click", (e) => {
+  if (!state.queueOpen) return;
+  const w = $("#queue-widget");
+  if (w && w.contains(e.target)) return;
+  closeQueuePopover();
+});
+document.addEventListener("keydown", (e) => {
+  if (e.key === "Escape" && state.queueOpen) {
+    closeQueuePopover();
+    const head = $("#queue-widget .qw-head");
+    if (head) head.focus();
+  }
+});
+
+let _queueSig = "";
 export function renderQueueWidget(q) {
   const w = $("#queue-widget");
-  w.innerHTML = "";
+  if (!w) return;
   // Cola = waiting. El run vivo no entra.
   const waiting = (q || []).filter((it) => (it.state === "queued" || it.state === "launching") && !(state.liveId && it.run_id === state.liveId));
-  w.className = "queue-widget" + (waiting.length ? "" : " qw-idle");
-  w.appendChild(el("div", { class: "qw-head" },
+  if (!waiting.length) state.queueOpen = false;
+  const open = Boolean(waiting.length && state.queueOpen);
+  const sig = JSON.stringify(waiting.map((it) => [it.qid, it.state, it.title, it.target, it.harness, it.mode, it.model, it.backup_model, it.ctf, it.ssh_host, it.ssh_user]));
+  if (sig === _queueSig && w.firstChild) {
+    w.classList.toggle("open", open);
+    const h = w.querySelector(".qw-head");
+    if (h) h.setAttribute("aria-expanded", open ? "true" : "false");
+    return;
+  }
+  _queueSig = sig;
+  const active = document.activeElement;
+  const focusKind = active && w.contains(active)
+    ? (active.classList.contains("qw-head") ? "head" : (active.dataset && active.dataset.qid ? "qid:" + active.dataset.qid : ""))
+    : "";
+  w.innerHTML = "";
+  w.className = "queue-widget" + (waiting.length ? "" : " qw-idle") + (open ? " open" : "");
+  const head = el("button", {
+    type: "button",
+    class: "qw-head",
+    "aria-expanded": open ? "true" : "false",
+    "aria-controls": "qw-list",
+    "aria-disabled": waiting.length ? null : "true",
+    title: "Runs en cola",
+    onclick: () => {
+      if (!waiting.length) return;
+      state.queueOpen = !state.queueOpen;
+      w.classList.toggle("open", state.queueOpen);
+      head.setAttribute("aria-expanded", state.queueOpen ? "true" : "false");
+    },
+  },
     el("span", { class: "qw-title" }, "Cola"),
     el("span", { class: "qw-count" + (waiting.length ? " hot" : "") }, String(waiting.length)),
-  ));
-  if (!waiting.length) { w.appendChild(el("div", { class: "qw-empty" }, "sin runs en cola")); return; }
-  const list = el("div", { class: "qw-list" });
+  );
+  w.appendChild(head);
+  if (!waiting.length) {
+    if (focusKind) head.focus({ preventScroll: true });
+    return;
+  }
+  const list = el("div", { class: "qw-list", id: "qw-list", role: "list" });
   for (const it of waiting) {
-    list.appendChild(el("div", { class: "qw-item" },
+    list.appendChild(el("div", { class: "qw-item", role: "listitem" },
       el("div", { class: "qi-main" },
         el("div", { class: "qi-t" }, it.title || it.target),
-        el("div", { class: "qi-sub" }, `${it.ctf ? "CTF · " : ""}${it.title ? it.target + " · " : ""}${it.harness || "opencode"} · ${it.mode} · ${(it.model || "").split("/").pop()}${it.backup_model ? ` → backup ${(it.backup_model || "").split("/").pop()}` : ""}${sshBit(it)}`),
+        el("div", { class: "qi-sub" }, `${it.ctf ? "CTF · " : ""}${it.title ? it.target + " · " : ""}${it.harness || "opencode"} · ${it.mode} · ${(it.model || "").split("/").pop()}${it.backup_model ? ` → respaldo ${(it.backup_model || "").split("/").pop()}` : ""}${sshBit(it)}`),
       ),
-      el("button", { class: "qi-x", title: "Quitar de la cola", onclick: async () => { try { await api.del(`/api/queue/${it.qid}`); refreshHeader(); } catch (e) { toast(e.message || "No se pudo quitar", "err"); } } }, "\u00d7"),
+      el("button", {
+        type: "button",
+        class: "qi-x",
+        "data-qid": String(it.qid || ""),
+        title: "Quitar de la cola",
+        "aria-label": "Quitar de la cola",
+        onclick: async (e) => {
+          e.stopPropagation();
+          try { await api.del(`/api/queue/${it.qid}`); refreshHeader(); }
+          catch (err) { toast(err.message || "No se pudo quitar", "err"); }
+        },
+      }, "\u00d7"),
     ));
   }
   w.appendChild(list);
+  if (focusKind === "head") head.focus({ preventScroll: true });
+  else if (focusKind.startsWith("qid:")) {
+    const qid = focusKind.slice(4);
+    const same = [...w.querySelectorAll(".qi-x")].find((b) => b.dataset.qid === qid);
+    (same || head).focus({ preventScroll: true });
+  }
 }
 
 export async function renderOperar(view, gen) {
@@ -382,7 +459,7 @@ export function renderOperarLaunching(view) {
     el("div", { class: "hero-shield", html: heroShield }),
     el("h1", {}, "Arrancando el sandbox…"),
     el("p", {}, "El engagement ya está en marcha. En unos segundos verás la consola aquí, sin recargar."),
-    el("div", { class: "wait-bar", style: "width:min(360px,100%)" }, el("div", { class: "wait-bar-fill" })),
+    el("div", { class: "wait-bar narrow" }, el("div", { class: "wait-bar-fill" })),
   ));
 }
 
@@ -393,11 +470,11 @@ export function renderOperarLaunchFailed(view, item) {
     el("div", { class: "hero-shield", html: heroShield }),
     el("h1", {}, "No se pudo lanzar"),
     el("p", {}, what ? `El run de ${what} no llegó a arrancar. Esto es lo que dijo:` : "El run no llegó a arrancar. Esto es lo que dijo:"),
-    el("pre", { class: "launch-err" }, String(item.error || "sin detalle")),
+    codeBox(String(item.error || "sin detalle"), { label: "Detalle del error", wrap: true, tone: "crit", className: "launch-err" }),
     el("div", { class: "hero-actions" },
-      el("button", { class: "btn icon", html: ICON.play + "<span>Volver a Lanzar</span>", onclick: () => { state.launchError = null; setView("lanzar"); } }),
-      item.run_id ? el("button", { class: "btn ghost", onclick: () => { state.launchError = null; openRun(item.run_id); } }, "Ver el run") : null,
-      el("button", { class: "btn ghost", onclick: dismiss }, "Cerrar"),
+      el("button", { type: "button", class: "btn icon", html: ICON.play + "<span>Volver a Lanzar</span>", onclick: () => { state.launchError = null; setView("lanzar"); } }),
+      item.run_id ? el("button", { type: "button", class: "btn ghost", onclick: () => { state.launchError = null; openRun(item.run_id); } }, "Ver el run") : null,
+      el("button", { type: "button", class: "btn ghost", onclick: dismiss }, "Cerrar"),
     ),
   ));
 }
@@ -408,8 +485,8 @@ export function renderOperarIdle(view, runs) {
     el("h1", {}, "Sin engagement activo"),
     el("p", {}, "No hay ningún run en marcha. Lanza un engagement autorizado para desplegar el sandbox y el agente. Aquí verás la consola en vivo, los comandos, la red y las evidencias."),
     el("div", { class: "hero-actions" },
-      el("button", { class: "btn icon", html: ICON.play + "<span>Lanzar engagement</span>", onclick: () => setView("lanzar") }),
-      el("button", { class: "btn ghost", onclick: () => setView("historial") }, "Ver historial"),
+      el("button", { type: "button", class: "btn icon", html: ICON.play + "<span>Lanzar engagement</span>", onclick: () => setView("lanzar") }),
+      el("button", { type: "button", class: "btn ghost", onclick: () => setView("historial") }, "Ver historial"),
     ),
   );
   view.appendChild(hero);
@@ -421,7 +498,16 @@ export function renderOperarIdle(view, runs) {
     const s = r._stats || {};
     const sev = s.findings_by_severity || {};
     const tgt = cardTarget(r);
-    const card = el("div", { class: "run-card", role: "link", "aria-label": "Abrir " + cardTitle(r), onclick: () => openRun(r.run_id) },
+    const shortMod = (r.model || "").split("/").pop();
+    const shortBak = r.backup_model ? (r.backup_model || "").split("/").pop() : "";
+    const card = el("div", {
+      class: "run-card",
+      role: "link",
+      tabindex: "0",
+      "aria-label": "Abrir " + cardTitle(r),
+      title: r.run_id,
+      onclick: () => openRun(r.run_id),
+    },
       el("div", { class: "rc-top" },
         el("div", { class: "rc-name" },
           el("span", { class: "rc-title" }, cardTitle(r)),
@@ -430,12 +516,17 @@ export function renderOperarIdle(view, runs) {
         ),
         statusBadge(r),
       ),
-      el("div", { class: "rc-id" }, r.run_id),
-      el("div", { class: "rc-target" }, tgt || "(sin target)"),
-      el("div", { class: "rc-meta" }, `${r.harness || "opencode"} · ${r.mode || "?"} · ${(r.model || "").split("/").pop()}${r.backup_model ? ` → ${(r.backup_model || "").split("/").pop()}` : ""}${sshBit(r)}`),
+      el("div", { class: "rc-target" }, tgt || "(sin objetivo)"),
+      el("div", { class: "rc-meta metaline" },
+        el("span", { class: "mi" }, fmtRunWhen(r)),
+        el("span", { class: "mi" }, r.harness || "opencode"),
+        el("span", { class: "mi" }, r.mode || "?"),
+        shortMod ? el("span", { class: "mi" }, el("span", { class: "mi-v accent" }, shortMod)) : null,
+        shortBak ? el("span", { class: "mi", title: "Respaldo: " + shortBak }, "→ " + shortBak) : null,
+      ),
       el("div", { class: "rc-foot" },
         el("div", { class: "sev-row" }, ...sevMini(sev)),
-        el("button", { class: "btn ghost small", onclick: (e) => { e.stopPropagation(); openReport(r.run_id); } }, "Informe"),
+        el("button", { type: "button", class: "btn quiet small", onclick: (e) => { e.stopPropagation(); openReport(r.run_id); } }, "Informe"),
       ),
     );
     grid.appendChild(card);
@@ -448,6 +539,6 @@ export function sevMini(sev) {
   for (const k of ["critical", "high", "medium", "low"]) {
     if (sev[k]) out.push(el("span", { class: "sev " + k }, k[0].toUpperCase(), el("b", {}, String(sev[k]))));
   }
-  if (!out.length) out.push(el("span", { class: "mono-small" }, "sin findings"));
+  if (!out.length) out.push(el("span", { class: "rc-none" }, "sin hallazgos"));
   return out;
 }

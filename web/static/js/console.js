@@ -75,12 +75,17 @@ export function polishConsoleRows(row) {
 
 export function consoleLegend() {
   const items = [
-    ["var(--console-agent)", "agente"], ["var(--console-conscience)", "agente — conciencia"], ["var(--console-guard)", "salvaguarda"],
-    ["var(--console-cmd)", "comando"], ["var(--console-sys)", "sistema"], ["var(--console-find)", "hallazgo"], ["var(--console-err)", "error"],
+    ["k-agent", "agente"],
+    ["k-conscience", "conciencia"],
+    ["k-guard", "salvaguarda"],
+    ["k-cmd", "comando"],
+    ["k-sys", "sistema"],
+    ["k-find", "hallazgo"],
+    ["k-err", "error"],
   ];
   return el("div", { class: "console-legend" },
-    el("span", { class: "cl-note" }, "Cronología con hora. Sin el JSON interno; desplaza para todo el run. La salida de cada comando está en Comandos."),
-    ...items.map(([c, t]) => el("span", {}, el("i", { style: `background:${c}` }), t)));
+    ...items.map(([k, t]) => el("span", { class: "cl-item" }, el("i", { class: "cl-dot " + k, "aria-hidden": "true" }), t)),
+  );
 }
 
 export function evTime(ev) {
@@ -358,7 +363,17 @@ export function tabConsole(panel, runId, isLive) {
   const box = el("div", { class: "console" });
   const virt = el("div", { class: "console-virt" });
   box.appendChild(virt);
-  panel.appendChild(el("div", { class: "console-wrap" }, consoleLegend(), box));
+  const head = el("div", { class: "console-head" },
+    consoleLegend(),
+    el("span", {
+      class: "cl-info",
+      tabindex: "0",
+      role: "note",
+      title: "Cronología con hora, sin el JSON interno. Desplázate para ver todo el run. La salida de cada comando está en Comandos.",
+      "aria-label": "Cronología con hora, sin el JSON interno. Desplázate para ver todo el run. La salida de cada comando está en Comandos.",
+    }, "?"),
+  );
+  panel.appendChild(el("div", { class: "console-wrap" }, head, box));
 
   const atBottom = () => box.scrollTop + box.clientHeight >= box.scrollHeight - 2;
   let follow = true;
@@ -389,11 +404,11 @@ export function tabConsole(panel, runId, isLive) {
     }
     return lo;
   };
-  const paintLine = (item, i, top, h) => {
+  const paintLine = (item, i, top) => {
     const speech = isSpeech(item.cls);
     const line = el("span", {
       class: "ln " + item.cls + (speech ? " ln-speech" : ""),
-      style: speech ? ("top:" + top + "px;min-height:" + h + "px") : ("top:" + top + "px;height:" + ROW + "px"),
+      style: speech ? ("top:" + top + "px") : ("top:" + top + "px;height:" + ROW + "px"),
       "data-i": String(i),
     });
     line.appendChild(el("span", { class: "c-ts" }, item.ts ? fmtTs(item.ts) : ""));
@@ -454,6 +469,11 @@ export function tabConsole(panel, runId, isLive) {
       paintWindow(false);
     });
   }, { passive: true });
+  let ro = null;
+  if (typeof ResizeObserver !== "undefined") {
+    ro = new ResizeObserver(() => paintWindow(follow));
+    ro.observe(box);
+  }
   paintWindow(true);
 
   const push = (cls, text, ts) => {
@@ -520,6 +540,8 @@ export function tabConsole(panel, runId, isLive) {
     alive = false;
     buf.watching = false;
     buf.items = buf.items.filter((x) => !x._carga);   // si no, la próxima vez no se pediría
+    if (paintRaf) { cancelAnimationFrame(paintRaf); paintRaf = 0; }
+    if (ro) { try { ro.disconnect(); } catch {} ro = null; }
     try { ac.abort(); } catch {}
     if (state.es.console) { try { state.es.console.close(); } catch {} delete state.es.console; }
   };

@@ -10,6 +10,7 @@ import json
 import os
 import re
 import shutil
+import stat
 import subprocess
 import sys
 import threading
@@ -24,6 +25,7 @@ from typing import Any, Callable
 try:
     from flagspec import (
         NOT_FLAGS,
+        no_es_flag,
         console_rejections,
         flag_rejections,
         found_count,
@@ -37,6 +39,7 @@ try:
 except ImportError:  # host: paquete internal
     from internal.flagspec import (
         NOT_FLAGS,
+        no_es_flag,
         console_rejections,
         flag_rejections,
         found_count,
@@ -47,6 +50,10 @@ except ImportError:  # host: paquete internal
         privesc_gap,
         sync_findings,
     )
+try:
+    from escritura import escribir_bajo, leer_bajo
+except ImportError:  # host: paquete internal
+    from internal.escritura import escribir_bajo, leer_bajo
 
 OUT = Path(os.environ.get("AEGIS_OUT", "/run/aegis/out"))
 STATE_PATH = OUT / "engagement.json"
@@ -227,7 +234,7 @@ def _finalize_state(state: dict[str, Any], out_dir: Path) -> None:
 def _write_state_atomic(state: dict[str, Any], p: Path) -> None:
     p.parent.mkdir(parents=True, exist_ok=True)
     tmp = p.with_suffix(".json.tmp")
-    tmp.write_text(json.dumps(state, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
+    _escribir_tmp(tmp, json.dumps(state, indent=2, ensure_ascii=False) + "\n")
     tmp.replace(p)
 
 
@@ -235,17 +242,33 @@ def _atomic_write_json(p: Path, obj: Any) -> None:
     """Escritura atómica (tmp+replace) para sidecars JSON pequeños (pivot-meta, etc.)."""
     p.parent.mkdir(parents=True, exist_ok=True)
     tmp = p.with_name(p.name + ".tmp")
-    tmp.write_text(json.dumps(obj, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
+    _escribir_tmp(tmp, json.dumps(obj, indent=2, ensure_ascii=False) + "\n")
     tmp.replace(p)
+
+
+def _escribir_tmp(tmp: Path, text: str) -> None:
+    # Un .tmp que deje el contenedor (p. ej. un enlace) se quita: el nombre es solo nuestro.
+    try:
+        tmp.unlink()
+    except FileNotFoundError:
+        pass
+    _escribir_sin_enlaces(tmp, text)
 
 
 def _write_sidecars(state: dict[str, Any], p: Path) -> None:
     out_dir = p.parent
-    render_md(state, p.with_name("STATE.md"))
-    write_next(state, out_dir / "NEXT.md")
-    write_pivot(state, out_dir / "PIVOT.md")
-    write_recap(state, out_dir / "RECAP.md")
-    write_resume_card(out_dir, state)
+    # Uno que falle (p. ej. el agente dejó un enlace con ese nombre) no tapa a los demás.
+    for escribir in (
+        lambda: render_md(state, p.with_name("STATE.md")),
+        lambda: write_next(state, out_dir / "NEXT.md"),
+        lambda: write_pivot(state, out_dir / "PIVOT.md"),
+        lambda: write_recap(state, out_dir / "RECAP.md"),
+        lambda: write_resume_card(out_dir, state),
+    ):
+        try:
+            escribir()
+        except OSError:
+            pass
 
 
 # Lock por fichero, reentrante dentro del proceso y exclusivo entre procesos (flock).
@@ -269,7 +292,7 @@ def _state_lock(p: Path):
         if entry[1] == 0:
             p.parent.mkdir(parents=True, exist_ok=True)
             lockp = p.with_name(p.name + ".lock")
-            fd = lockp.open("a+", encoding="utf-8")
+            fd = _abrir_lock(lockp)
             fcntl.flock(fd.fileno(), fcntl.LOCK_EX)
             entry[2] = fd
         entry[1] += 1
@@ -284,6 +307,22 @@ def _state_lock(p: Path):
             finally:
                 fd.close()
         rlock.release()
+
+
+def _abrir_lock(lockp: Path):
+    # El .lock está en la carpeta del run: si el contenedor deja ahí un enlace, se quita.
+    flags = os.O_RDWR | os.O_CREAT | os.O_APPEND | os.O_NOFOLLOW | os.O_NONBLOCK
+    try:
+        fd = os.open(lockp, flags, 0o644)
+    except OSError:
+        if not lockp.is_symlink():
+            raise
+        lockp.unlink()
+        fd = os.open(lockp, flags, 0o644)
+    if not stat.S_ISREG(os.fstat(fd).st_mode):
+        os.close(fd)
+        raise OSError(f"{lockp} no es un fichero normal")
+    return os.fdopen(fd, "a+", encoding="utf-8")
 
 
 def save(state: dict[str, Any], path: Path | None = None, *, sidecars: bool = True) -> None:
@@ -997,7 +1036,7 @@ def add_flag(
     emit: bool = True,
 ) -> bool:
     value = (value or "").strip()
-    if not value or value.lower() in NOT_FLAGS:
+    if not value or no_es_flag(value):
         return False
     flags = state.setdefault("flags", [])
     normalize_flags(state)
@@ -1802,7 +1841,7 @@ def write_pivot(state: dict[str, Any], dest: Path | None = None) -> str:
         text = "\n".join(lines) + "\n"
         if dest is not None:
             dest.parent.mkdir(parents=True, exist_ok=True)
-            dest.write_text(text, encoding="utf-8")
+            _escribir_sin_enlaces(dest, text)
         return text
     if layer == "container":
         lines.append(
@@ -1844,7 +1883,7 @@ def write_pivot(state: dict[str, Any], dest: Path | None = None) -> str:
     text = "\n".join(lines) + "\n"
     if dest is not None:
         dest.parent.mkdir(parents=True, exist_ok=True)
-        dest.write_text(text, encoding="utf-8")
+        _escribir_sin_enlaces(dest, text)
     return text
 
 
@@ -2081,7 +2120,7 @@ def render_md(state: dict[str, Any], dest: Path | None = None) -> str:
         f"## Hipótesis\n{hyp_s}\n"
     )
     dest.parent.mkdir(parents=True, exist_ok=True)
-    if dest.is_file():
+    if dest.is_file() and not dest.is_symlink():
         try:
             prev = dest.read_text(encoding="utf-8")
         except OSError:
@@ -2090,10 +2129,23 @@ def render_md(state: dict[str, Any], dest: Path | None = None) -> str:
         # versión auto (más corta) -> esa va a STATE.auto.md. La staleness en un resume
         # se evita en seed_resume, que ya NO copia el STATE.md del run muerto.
         if len(prev) > len(md) + 80:
-            dest.with_name("STATE.auto.md").write_text(md, encoding="utf-8")
+            _escribir_sin_enlaces(dest.with_name("STATE.auto.md"), md)
             return md
-    dest.write_text(md, encoding="utf-8")
+    _escribir_sin_enlaces(dest, md)
     return md
+
+
+def _escribir_sin_enlaces(path: Path, text: str) -> None:
+    # El host escribe en la carpeta que el contenedor monta: un enlace ahí no se sigue.
+    fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC | os.O_NOFOLLOW | os.O_NONBLOCK, 0o644)
+    try:
+        if not stat.S_ISREG(os.fstat(fd).st_mode):
+            raise OSError(f"{path} no es un fichero normal")
+        data = text.encode("utf-8")
+        while data:
+            data = data[os.write(fd, data):]
+    finally:
+        os.close(fd)
 
 
 def parse_kerbrute(text: str) -> list[str]:
@@ -2111,6 +2163,9 @@ def parse_nxc(text: str) -> tuple[list[str], list[dict[str, str]]]:
     for m in re.finditer(r"\[\+\]\s+(\S+)", text):
         token = m.group(1).strip().rstrip(".,;")
         if "://" in token:
+            continue
+        # «[+] Url:  http://…» de la cabecera de gobuster: sin dominio ni contraseña no es un hit.
+        if token.endswith(":") and "\\" not in token and "@" not in token:
             continue
         user = ""
         secret = ""
@@ -2687,7 +2742,7 @@ def parse_flags(text: str) -> list[dict[str, str]]:
     not_flag: set[str] = set(NOT_FLAGS)
     for hm in re.finditer(r"\b([a-fA-F0-9]{32})\b", raw):
         val = hm.group(1).lower()
-        if val in not_flag:
+        if val in not_flag or no_es_flag(val):
             continue
         if hex_context(raw, hm.start(1), hm.end(1)):
             not_flag.add(val)
@@ -3270,7 +3325,7 @@ def write_next(state: dict[str, Any], dest: Path | None = None) -> str:
     body = critic_rules(state, out=dest.parent)
     text = "# NEXT (critic)\n" + (body + "\n" if body else next_move(state, out=dest.parent) + "\n")
     dest.parent.mkdir(parents=True, exist_ok=True)
-    dest.write_text(text, encoding="utf-8")
+    _escribir_sin_enlaces(dest, text)
     return text
 
 
@@ -3319,7 +3374,7 @@ def write_recap(state: dict[str, Any], dest: Path | None = None) -> str:
     dest = dest or (OUT / "RECAP.md")
     text = operator_recap(state, out=dest.parent) + "\n"
     dest.parent.mkdir(parents=True, exist_ok=True)
-    dest.write_text(text, encoding="utf-8")
+    _escribir_sin_enlaces(dest, text)
     return text
 
 
@@ -3691,7 +3746,7 @@ def _resume_next(
 def write_resume_card(out: Path, state: dict[str, Any] | None = None) -> str:
     text = resume_card(out, state) + "\n"
     dest = out / "RESUME.md"
-    dest.write_text(text, encoding="utf-8")
+    _escribir_sin_enlaces(dest, text)
     return text
 
 
@@ -3713,13 +3768,13 @@ def consume_steer(out_dir: Path | None = None) -> str:
 
 
 def enqueue_job(out_dir: Path, kind: str, **payload: Any) -> None:
-    dest = out_dir / "jobs"
-    dest.mkdir(parents=True, exist_ok=True)
     rec = {"kind": kind, "ts": now_ts(), **payload}
     # Mismo lock que engagement.json: serializa el append frente al rewrite de run_jobs.
     with _state_lock(out_dir / "engagement.json"):
-        with (dest / "pending.jsonl").open("a", encoding="utf-8") as fh:
-            fh.write(json.dumps(rec, ensure_ascii=False) + "\n")
+        try:
+            escribir_bajo(out_dir, "jobs/pending.jsonl", json.dumps(rec, ensure_ascii=False) + "\n", anadir=True)
+        except OSError:
+            pass
 
 
 def _job_status(state: dict[str, Any], name: str) -> str:
@@ -3785,10 +3840,14 @@ def _iter_loot_files(out_dir: Path) -> list[Path]:
     return found[:12]
 
 
-def extract_strings(path: Path, min_len: int = 6, limit: int = 200_000) -> str:
+def extract_strings(path: Path, min_len: int = 6, limit: int = 200_000, *, raiz: Path | None = None) -> str:
     try:
-        data = path.read_bytes()[: 12 * 1024 * 1024]
-    except OSError as exc:
+        if raiz is not None:
+            # En el host: loot/ es del contenedor y un enlace no debe leer ficheros de fuera.
+            data = leer_bajo(raiz, str(path.relative_to(raiz)), 12 * 1024 * 1024)
+        else:
+            data = path.read_bytes()[: 12 * 1024 * 1024]
+    except (OSError, ValueError) as exc:
         return f"{path.name}: {exc}\n"
     ascii_hits: list[str] = []
     cur = bytearray()
@@ -3836,11 +3895,9 @@ def forensic_job(state: dict[str, Any], out_dir: Path, *, heavy: bool = True) ->
             state.setdefault("_jobs", {})["forensic"] = {"status": "queued", "ts": now_ts()}
             enqueue_job(out_dir, "forensic")
         return "sin artefactos vmem/hive en loot/\n"
-    dest = out_dir / "loot" / "forensic"
-    dest.mkdir(parents=True, exist_ok=True)
     chunks: list[str] = []
     for f in files:
-        chunks.append(f"## {f}\n{extract_strings(f)}\n")
+        chunks.append(f"## {f}\n{extract_strings(f, raiz=out_dir)}\n")
         if heavy and (f.name.upper() in {"SAM", "SYSTEM", "SECURITY"} or f.suffix.lower() in {".hive"}):
             pk = _which("pypykatz")
             if pk:
@@ -3853,12 +3910,15 @@ def forensic_job(state: dict[str, Any], out_dir: Path, *, heavy: bool = True) ->
         if sd and f.name.upper() in {"NTDS.DIT", "SYSTEM"}:
             chunks.append(f"hay {f.name}: corre secretsdump contra el par SYSTEM+NTDS (no reinventes strings)\n")
     text = "\n".join(chunks)
-    (dest / "summary.txt").write_text(text, encoding="utf-8")
+    try:
+        escribir_bajo(out_dir, "loot/forensic/summary.txt", text)
+    except OSError:
+        pass
     ingest_text(state, text)
     jobs = state.setdefault("_jobs", {})
     jobs["forensic"] = {"status": "done", "ts": now_ts(), "files": [str(p) for p in files]}
     save(state, out_dir / "engagement.json")
-    return f"forense archivos={len(files)} → {dest / 'summary.txt'}\n"
+    return f"forense archivos={len(files)} → {out_dir / 'loot' / 'forensic' / 'summary.txt'}\n"
 
 
 def browse_url(url: str, out_dir: Path | None = None, timeout: int = 20) -> str:
@@ -3919,7 +3979,10 @@ def run_jobs(
                     leftover.append(line)
                 elif kind == "forensic" and _job_status(state, "forensic") != "done":
                     leftover.append(line)
-            pending.write_text("\n".join(leftover) + ("\n" if leftover else ""), encoding="utf-8")
+            try:
+                escribir_bajo(out, "jobs/pending.jsonl", "\n".join(leftover) + ("\n" if leftover else ""))
+            except OSError:
+                pass
         save(state, path, sidecars=sidecars)
     return state
 
@@ -3942,6 +4005,8 @@ def record_cmd(state: dict[str, Any], argv: str) -> dict[str, Any]:
     cls = classify_cmd(argv)
     fp = cmd_fingerprint(argv)
     log = state.setdefault("cmd_log", [])
+    # cmd_log guarda solo los últimos CMD_LOG_MAX; el total sigue creciendo.
+    state["commands_total"] = int(state.get("commands_total") or len(log)) + 1
     rec = {"cls": cls, "fp": fp, "argv": argv[:240], "ts": now_ts()}
     log.append(rec)
     if len(log) > CMD_LOG_MAX:
@@ -4371,8 +4436,8 @@ def _extract_console_commands(raw: str) -> list[str]:
             cmd = str(args.get("command") or "").strip()
             if cmd:
                 cmds.append(cmd)
-        # Codex: eventos item.* / command, con command a nivel raíz o en item
-        if obj.get("type") in {"item.completed", "item.started", "command"}:
+        # Codex: item.started y item.completed traen el mismo comando; solo el segundo cuenta.
+        if obj.get("type") in {"item.completed", "command"}:
             cmd = obj.get("command")
             if not cmd and isinstance(obj.get("item"), dict):
                 cmd = obj["item"].get("command")
@@ -4388,21 +4453,39 @@ def ingest_console(
     with_cmds: bool = False,
     skip_flags: bool = False,
     skip_creds: bool = False,
+    final: bool = False,
 ) -> dict[str, int]:
     if not path.is_file():
         return {"users": 0, "creds": 0, "flags": 0, "access": 0, "ports": 0, "paths": 0}
-    data = path.read_bytes()
     cur = int((state.get("_ingest") or {}).get("console") or 0)
-    if cur > len(data):
-        cur = 0
-    chunk = data[cur:].decode("utf-8", errors="replace")
-    state.setdefault("_ingest", {})["console"] = len(data)
+    try:
+        with path.open("rb") as fh:
+            size = os.fstat(fh.fileno()).st_size
+            if cur > size:
+                cur = 0
+            fh.seek(cur)
+            raw = fh.read(size - cur)
+    except OSError:
+        return {"users": 0, "creds": 0, "flags": 0, "access": 0, "ports": 0, "paths": 0}
+    # Solo líneas completas: una línea JSON a medias se lee entera en el siguiente tick.
+    if not final:
+        raw = raw[: raw.rfind(b"\n") + 1]
+    state.setdefault("_ingest", {})["console"] = cur + len(raw)
+    chunk = raw.decode("utf-8", errors="replace")
+
+    def _rechazos(vals: Any) -> dict[str, str]:
+        # La consola entera solo hace falta si aparece una flag candidata.
+        try:
+            return console_rejections(path.read_bytes(), vals)
+        except OSError:
+            return {}
+
     delta = ingest_text(
         state,
         _extract_console_text(chunk),
         skip_flags=skip_flags,
         skip_creds=skip_creds,
-        flag_check=lambda vals: console_rejections(data, vals),
+        flag_check=_rechazos,
     )
     if with_cmds:
         # Solo el trozo nuevo → cada comando se registra una vez, sin doble conteo.
@@ -4411,8 +4494,9 @@ def ingest_console(
     return delta
 
 
-def ingest_audit(state: dict[str, Any], path: Path) -> int:
-    if not path.is_file():
+def ingest_audit(state: dict[str, Any], path: Path, *, with_cmds: bool = True) -> int:
+    # Sin cmd_log de aquí (Cursor, Codex) no hay nada que sacar: no releer 20 MB cada tick.
+    if not with_cmds or not path.is_file():
         return 0
     lines = path.read_text(encoding="utf-8", errors="replace").splitlines()
     cur = int((state.get("_ingest") or {}).get("audit") or 0)
@@ -4427,7 +4511,8 @@ def ingest_audit(state: dict[str, Any], path: Path) -> int:
         argv = str(rec.get("argv") or rec.get("cmd") or "")
         if not argv:
             continue
-        record_cmd(state, argv)
+        if with_cmds:
+            record_cmd(state, argv)
         n += 1
     state.setdefault("_ingest", {})["audit"] = len(lines)
     return n
@@ -4611,17 +4696,35 @@ def _ensure_loot_flag_file(out_dir: Path, kind: str, value: str) -> None:
     try:
         if dest.is_file() and dest.stat().st_size > 0:
             return
-        dest.parent.mkdir(parents=True, exist_ok=True)
-        dest.write_text(token + "\n", encoding="utf-8")
+        escribir_bajo(out_dir, f"loot/{name}", token + "\n")
     except OSError:
         return
 
 
-def refresh_state(out_dir: Path | None = None, *, sidecars: bool = True) -> dict[str, Any]:
+# El shell de estos harness casi nunca pasa por BASH_ENV: el audit solo ve su arranque.
+_CMDS_DE_CONSOLA = frozenset({"cursor", "codex"})
+
+
+def _harness_del_run(out: Path) -> str:
+    for name in ("meta.json", "brief.json"):
+        try:
+            data = json.loads((out / name).read_text(encoding="utf-8"))
+        except (OSError, json.JSONDecodeError):
+            continue
+        if isinstance(data, dict) and data.get("harness"):
+            return str(data["harness"]).strip().lower()
+    return ""
+
+
+def refresh_state(
+    out_dir: Path | None = None, *, sidecars: bool = True, final: bool = False, describir: bool = True
+) -> dict[str, Any]:
     """Ingiere consola+audit y persiste. Lo llama el sidecar y el persist.
 
     Read-modify-write bajo lock: host y contenedor corren esto en paralelo y sin el
     lock sostenido perderían comandos/creds/flags (last-write-wins).
+    final=True (cierre) lee también la última línea aunque no acabe en salto.
+    describir=False no redacta fichas nuevas con el LLM.
     """
     out = out_dir or OUT
     path = out / "engagement.json"
@@ -4631,7 +4734,9 @@ def refresh_state(out_dir: Path | None = None, *, sidecars: bool = True) -> dict
         kinds = fact_kinds_present(out)
         # cmd_log sale del audit; si no hay comandos usables, de la consola (para
         # que la detección de bucles no se quede ciega). Con audit no se lee la
-        # consola, para no contar dos veces.
+        # consola, para no contar dos veces. Cursor y Codex: siempre de la consola.
+        cmds_consola = _harness_del_run(out) in _CMDS_DE_CONSOLA
+        cmds_de_consola = cmds_consola or not _audit_has_commands(audit_path)
         # Flags/creds: con fact.* ya no se reparsea la consola. CTF a medias: sí.
         ctf_spec = load_contract(out)
         ctf_done = bool(ctf_spec.get("enabled") and is_complete(out, ctf_spec))
@@ -4639,12 +4744,14 @@ def refresh_state(out_dir: Path | None = None, *, sidecars: bool = True) -> dict
         ingest_console(
             state,
             out / "console.log",
-            with_cmds=not _audit_has_commands(audit_path),
+            with_cmds=cmds_de_consola,
             skip_flags=skip_flags,
             skip_creds="cred" in kinds,
+            final=final,
         )
         ingest_scan_artifacts(state, out)
-        ingest_audit(state, audit_path)
+        ingest_audit(state, audit_path, with_cmds=not cmds_consola)
+        state.setdefault("_ingest", {})["cmds_src"] = "console" if cmds_de_consola else "audit"
         ingest_disk_flags(state, out)
         normalize_flags(state)
         prune_rejected_flags(state, out)
@@ -4667,6 +4774,8 @@ def refresh_state(out_dir: Path | None = None, *, sidecars: bool = True) -> dict
         created = sync_findings(out)
     except OSError:
         pass
+    if not describir:
+        return state
     try:
         from internal.flagspec import describe_live_findings
 

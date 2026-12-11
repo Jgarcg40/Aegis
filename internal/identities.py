@@ -127,6 +127,8 @@ _NAME_TLD = frozenset(
 )
 # SAM DOMINIO\usuario (≥2 chars). `PING\r` / `GET dir\r` de redis-cli no es una cuenta.
 _DOMAIN = re.compile(r"\b([A-Za-z0-9.-]{1,32})\\([A-Za-z][A-Za-z0-9._$-]{1,63})\b")
+# Uid:\t33\t33 de /proc/*/status: escape seguido de números.
+_ESCAPE_NUM = re.compile(r"[nrt]\d+")
 _UID = re.compile(r"\buid=\d+\(([A-Za-z_][A-Za-z0-9._$-]*)\)")
 _COMO_NAMED = re.compile(
     r"\b(?:como|as)\s+(?:(?:el|la|un|una)\s+)?usuario\s+['\"]?"
@@ -145,6 +147,20 @@ _COMO_EJECUCION = re.compile(
     r"executed|executing|sesi[oó]n|session|acceso|access|foothold|whoami|uid=\d+)\b",
     re.I,
 )
+# «telnetd como root» tras «ejecución…:» describe el servicio, no la sesión del agente.
+_CORTE_FRASE = re.compile(r"[.:;()\[\]]")
+
+
+def _como_es_ejecucion(texto: str, pos: int) -> bool:
+    """«ejecución/shell/RCE … como root» en la misma frase y cerca; no un servicio que corre como root."""
+    ventana = texto[max(0, pos - 60):pos]
+    hits = list(_COMO_EJECUCION.finditer(ventana))
+    if not hits:
+        return False
+    resto = ventana[hits[-1].end():]
+    return len(resto) <= 30 and not _CORTE_FRASE.search(resto)
+
+
 # /home/engineer/user.txt — el user de Linux está en la ruta, no en «como X».
 _HOME_USER = re.compile(r"/home/([A-Za-z_][A-Za-z0-9._$-]{1,31})/")
 # `echo bestfriends | su haris -c 'id'` — clave validada, no un intento fallido.
@@ -551,6 +567,18 @@ def _clean_secret(secret: str) -> str:
 def _cli_flag_secret(secret: str) -> bool:
     """`--rid-brute` / `--shares`: flag de nxc, no una contraseña."""
     return bool(_CLI_FLAG_SECRET.fullmatch((secret or "").strip().strip("'\"")))
+
+
+_PASSWD_RESTO = re.compile(r"[x*!]:\d")
+
+
+def _no_es_par(user: str, secret: str) -> bool:
+    """Texto con forma user:pass que no es una credencial."""
+    if secret.startswith(":"):  # rcube_utils::is_simple_string
+        return True
+    if user.upper() in {"HH", "MM", "SS", "YYYY", "DD"}:  # 'YYYY-MM-DD HH:MM:SS'
+        return True
+    return bool(_PASSWD_RESTO.match(secret))  # martin:x:1000 de /etc/passwd
 
 
 def _secret_ok(secret: str) -> bool:
@@ -1068,6 +1096,36 @@ def _loot_plus_blob(root: Path) -> str:
     except OSError:
         return ""
     return "\n".join(chunks)
+
+
+_NXC_FALLOS_CACHE: dict[tuple, set[str]] = {}
+_NXC_RESULTADO = re.compile(r"\[([+-])\]\s+(?:[\w.-]+\\)?([\w.$-]+):")
+
+
+def _nxc_solo_fallos(root: Path, users: set[str]) -> set[str]:
+    """De users, los que en la consola solo tienen logins fallidos de nxc (`[-] DOM\\user:…`)."""
+    if not users:
+        return set()
+    path = root / "console.log"
+    try:
+        st = path.stat()
+        key = (str(path), st.st_size, st.st_mtime_ns, frozenset(users))
+        if key in _NXC_FALLOS_CACHE:
+            return _NXC_FALLOS_CACHE[key]
+        text = path.read_text(encoding="utf-8", errors="replace")
+    except OSError:
+        return set()
+    text = text.replace("\\\\", "\\")
+    fallo: set[str] = set()
+    exito: set[str] = set()
+    for m in _NXC_RESULTADO.finditer(text):
+        user = m.group(2).lower()
+        if user in users:
+            (exito if m.group(1) == "+" else fallo).add(user)
+    while len(_NXC_FALLOS_CACHE) >= 8:
+        _NXC_FALLOS_CACHE.pop(next(iter(_NXC_FALLOS_CACHE)))
+    _NXC_FALLOS_CACHE[key] = fallo - exito
+    return fallo - exito
 
 
 def _tried_blob(eng: dict[str, Any]) -> str:
@@ -1894,6 +1952,8 @@ def _from_finding(
             continue
         if dom.isdigit():
             continue
+        if _ESCAPE_NUM.fullmatch(dom) or _ESCAPE_NUM.fullmatch(usr):
+            continue
         if _resp_leftover(dom) or _resp_leftover(usr):
             continue
         if _php_namespace(dom, usr):
@@ -1922,6 +1982,8 @@ def _from_finding(
         if user.lower() in {"http", "https", "cve"} or user.upper().startswith("F-"):
             continue
         if user.isupper() and "_" in user:
+            continue
+        if _no_es_par(user, secret):
             continue
         if _metric_principal(user):
             continue
@@ -1986,7 +2048,7 @@ def _from_finding(
             key = name.lower()
             if not name or key in seen_como:
                 continue
-            if rx is _COMO_SERVICE and not _COMO_EJECUCION.search(id_blob[max(0, m.start() - 60):m.start()]):
+            if rx is _COMO_SERVICE and not _como_es_ejecucion(id_blob, m.start()):
                 continue
             if not _ascii_name_complete(id_blob, m.end(1)):
                 continue
@@ -2362,9 +2424,15 @@ def extract_identities(root: Path, *, eng: dict[str, Any] | None = None) -> list
                 secret_type="password" if useful else "",
             ),
         )
-    for cred in parse_nxc_cli_creds(tried):
+    cli_creds = parse_nxc_cli_creds(tried)
+    # Un -u/-p en el comando no prueba el login: si nxc solo dio [-] para ese usuario, no está comprometido.
+    plus = {str(c.get("user") or "").lower() for c in parse_nxc_plus_hits(enum_blob)}
+    fallidos = _nxc_solo_fallos(root, {str(c.get("user") or "").lower() for c in cli_creds} - plus)
+    for cred in cli_creds:
         secret = str(cred.get("secret") or "")
         useful = bool(secret) and _looks_like_password(secret)
+        if str(cred.get("user") or "").lower() in fallidos:
+            useful = False
         _merge(
             rows,
             _new(

@@ -479,6 +479,15 @@ def make_handler(ctx: Ctx):
             m = re.match(r"^/api/runs/([^/]+)/report\.pdf$", path)
             if m:
                 return self._report_pdf(unquote(m.group(1)))
+            m = re.match(r"^/api/runs/([^/]+)/report\.html$", path)
+            if m:
+                return self._report_html(unquote(m.group(1)))
+            m = re.match(r"^/api/runs/([^/]+)/report\.md$", path)
+            if m:
+                return self._report_md(unquote(m.group(1)))
+            m = re.match(r"^/api/runs/([^/]+)/report\.zip$", path)
+            if m:
+                return self._report_zip(unquote(m.group(1)))
             m = re.match(r"^/api/runs/([^/]+)/report$", path)
             if m:
                 return self._json(ctx.manager.report(unquote(m.group(1))))
@@ -945,6 +954,76 @@ def make_handler(ctx: Ctx):
                 self.wfile.write(data)
             except (BrokenPipeError, ConnectionResetError, OSError):
                 return None
+
+        def _send_attachment(self, data: bytes, ctype: str, filename: str):
+            self.send_response(200)
+            self.send_header("Content-Type", ctype)
+            self.send_header("Content-Length", str(len(data)))
+            self.send_header("Content-Disposition", content_disposition_attachment(filename))
+            self.send_header("Cache-Control", "no-store")
+            self.end_headers()
+            if getattr(self, "_head_only", False):
+                return None
+            try:
+                self.wfile.write(data)
+            except (BrokenPipeError, ConnectionResetError, OSError):
+                return None
+
+        def _report_md(self, run_id: str):
+            try:
+                rep = ctx.manager.report(run_id)
+            except FileNotFoundError:
+                return self._err("run no encontrado", 404)
+            md = (rep or {}).get("markdown") or ""
+            if not md.strip():
+                return self._err("sin informe todavía", 404)
+            return self._send_attachment(
+                md.encode("utf-8"),
+                "text/markdown; charset=utf-8",
+                f"aegis-{run_id}-informe.md",
+            )
+
+        def _report_html(self, run_id: str):
+            try:
+                rep = ctx.manager.report(run_id)
+            except FileNotFoundError:
+                return self._err("run no encontrado", 404)
+            md = (rep or {}).get("markdown") or ""
+            if not md.strip():
+                return self._err("sin informe todavía", 404)
+            from internal.report.pdf import report_print_html
+
+            title = str(((rep or {}).get("json") or {}).get("title") or "").strip()
+            doc = report_print_html(run_id, md, standalone=True, title=f"Aegis · {title}" if title else "")
+            return self._send_attachment(
+                doc.encode("utf-8"),
+                "text/html; charset=utf-8",
+                f"aegis-{run_id}-informe.html",
+            )
+
+        def _report_zip(self, run_id: str):
+            try:
+                rep = ctx.manager.report(run_id)
+            except FileNotFoundError:
+                return self._err("run no encontrado", 404)
+            md = (rep or {}).get("markdown") or ""
+            if not md.strip():
+                return self._err("sin informe todavía", 404)
+            root = ctx.manager.run_root(run_id)
+            if not root.is_dir() or root.is_symlink():
+                return self._err("run no encontrado", 404)
+            from internal.report.export import construir_zip_informe
+
+            rep_json = (rep or {}).get("json") or {}
+            title = str(rep_json.get("title") or "").strip()
+            data = construir_zip_informe(
+                root, run_id, md, rep_json, title=f"Aegis · {title}" if title else ""
+            )
+            return self._send_attachment(
+                data,
+                "application/zip",
+                f"aegis-{run_id}-paquete.zip",
+            )
 
         def _static(self, path: str):
             if path == "/" or path == "":

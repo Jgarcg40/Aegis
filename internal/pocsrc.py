@@ -376,16 +376,45 @@ def collect_sources(out_dir: Path, cmds: list[dict[str, Any]] | None = None) -> 
         if not isinstance(c, dict):
             continue
         rows.extend(_from_argv(str(c.get("argv") or ""), str(c.get("ts") or "")))
+    rows.extend(_fuentes_de_disco(out_dir))
+    return _dedupe_sources(rows)
+
+
+# (ruta) -> (firma de console.log y .audit, filas): Findings relee 40 MB en cada clic si no.
+_CACHE_FUENTES: dict[str, tuple[tuple, list[dict[str, Any]]]] = {}
+
+
+def _firma(path: Path) -> tuple:
+    try:
+        st = path.stat()
+    except OSError:
+        return (0, 0)
+    return (st.st_mtime_ns, st.st_size)
+
+
+def _fuentes_de_disco(out_dir: Path) -> list[dict[str, Any]]:
     audit = out_dir / ".audit" / "commands.jsonl"
+    firma = (_firma(out_dir / "console.log"), _firma(audit))
+    clave = str(out_dir.resolve())
+    hit = _CACHE_FUENTES.get(clave)
+    if hit and hit[0] == firma:
+        return [dict(r) for r in hit[1]]
+    rows: list[dict[str, Any]] = []
     if audit.is_file():
+        vistos: set[str] = set()
         try:
             for line in audit.read_text(encoding="utf-8", errors="replace").splitlines():
                 try:
                     rec = json.loads(line)
                 except json.JSONDecodeError:
                     continue
-                if isinstance(rec, dict):
-                    rows.extend(_from_argv(str(rec.get("argv") or ""), str(rec.get("ts") or "")))
+                if not isinstance(rec, dict):
+                    continue
+                argv = str(rec.get("argv") or "")
+                if argv in vistos:
+                    continue
+                vistos.add(argv)
+                rows.extend(_from_argv(argv, str(rec.get("ts") or "")))
         except OSError:
             pass
     for kind, text, ts in _console_payloads(out_dir):
@@ -395,7 +424,10 @@ def collect_sources(out_dir: Path, cmds: list[dict[str, Any]] | None = None) -> 
             rows.extend(_from_argv(f"curl {text}", ts))
         else:
             rows.extend(_from_argv(text, ts))
-    return _dedupe_sources(rows)
+    if len(_CACHE_FUENTES) >= 8:
+        _CACHE_FUENTES.pop(next(iter(_CACHE_FUENTES)))
+    _CACHE_FUENTES[clave] = (firma, [dict(r) for r in rows])
+    return rows
 
 
 def _dedupe_sources(rows: list[dict[str, Any]]) -> list[dict[str, Any]]:

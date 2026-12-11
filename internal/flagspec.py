@@ -1,6 +1,7 @@
 """Contrato de flags solo para modo CTF. La auditoría no lo usa."""
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 import re
@@ -134,14 +135,26 @@ def _is_word_byte(b: int) -> bool:
     return b == 95 or 48 <= b <= 57 or 65 <= b <= 90 or 97 <= b <= 122
 
 
+def no_es_flag(value: str) -> str:
+    """Motivo por el que un hash de 32 hex no puede ser una flag sin mirar la consola, o ""."""
+    v = (value or "").strip().lower()
+    if v in NOT_FLAGS:
+        return "hash conocido"
+    # Una flag de HTB es un md5: con menos de 6 dígitos distintos es una cabecera o un trozo de volcado.
+    if _HEX32.match(v) and len(set(v)) < 6:
+        return "hex de baja entropía"
+    return ""
+
+
 def _console_verdict(data: bytes, low: bytes, value: str) -> str:
     """Motivo por el que el console.log desmiente que `value` sea una flag, o "".
 
     Basta una aparición como id o como hash. Lo que solo sale en una búsqueda web
     (un writeup) tampoco vale, salvo que también salga en la salida real de un comando.
     """
-    if value in NOT_FLAGS:
-        return "hash conocido"
+    why = no_es_flag(value)
+    if why:
+        return why
     needle = value.encode("ascii")
     sources: dict[int, tuple[str, int]] = {}
     web = tool = False
@@ -157,6 +170,11 @@ def _console_verdict(data: bytes, low: bytes, value: str) -> str:
             if why:
                 return why
             ls = data.rfind(b"\n", 0, pos) + 1
+            # "<hash>  <fichero>" de un md5sum: es el hash del fichero, no lo que contiene.
+            if win[len(pre) + len(value) :][:2] in ("  ", " *"):
+                le = data.find(b"\n", end)
+                if b"md5sum" in low[ls : le if le >= 0 else len(data)]:
+                    return "md5sum"
             hit = sources.get(ls)
             if hit is None:
                 le = data.find(b"\n", end)
@@ -192,11 +210,39 @@ def console_rejections(data: bytes, values: Any) -> dict[str, str]:
 _VERDICTS: dict[str, tuple[tuple[int, int, int], dict[str, str]]] = {}
 
 
+def _md5s(texto: str) -> set[str]:
+    t = texto.strip()
+    return {hashlib.md5((t + fin).encode()).hexdigest() for fin in ("", "\n", "\r\n")} if t else set()
+
+
+def _md5_de_flags(out: Path, vals: set[str]) -> dict[str, str]:
+    """Los valores que son el md5 de otra flag o de loot/user.txt|root.txt: el agente comprueba
+    la copia con md5sum y ese hash acaba al lado de «user.txt» en una ficha."""
+    if not vals:
+        return {}
+    try:
+        from escritura import leer_bajo
+    except ImportError:  # host: paquete internal
+        from internal.escritura import leer_bajo
+    digests: set[str] = set()
+    for v in vals:
+        digests |= _md5s(v)
+    for name in ("user.txt", "root.txt"):
+        try:
+            raw = leer_bajo(out, f"loot/{name}", 4096)
+        except OSError:
+            continue
+        digests.add(hashlib.md5(raw).hexdigest())
+        digests |= _md5s(raw.decode("utf-8", errors="replace"))
+    return {v: "md5 de una flag" for v in vals if v in digests}
+
+
 def flag_rejections(out: Path, values: Any) -> dict[str, str]:
     """Como console_rejections, leyendo out/console.log. Se recuerda mientras el fichero no cambie."""
     vals = {str(v or "").strip().lower() for v in values}
     vals = {v for v in vals if _HEX32.match(v)}
-    bad = {v: "hash conocido" for v in vals if v in NOT_FLAGS}
+    bad = {v: no_es_flag(v) for v in vals if no_es_flag(v)}
+    bad.update(_md5_de_flags(out, vals - set(bad)))
     rest = vals - set(bad)
     if not rest:
         return bad

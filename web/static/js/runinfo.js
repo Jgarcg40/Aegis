@@ -1,4 +1,4 @@
-import { $, ICON, api, el, esc, fmtDurShort, num, runTitle, state, toast } from "./lib.js";
+import { $, ICON, api, copyBtn, el, esc, fmtDurShort, num, runTitle, state, toast } from "./lib.js";
 import { dropRuns, operarFace, refreshHeader, rememberLaunch, setView, watchUntilLive } from "./shell.js";
 import { openRun } from "./historial.js";
 import { openConfirm, openPrompt } from "./modals.js";
@@ -230,23 +230,18 @@ export function copyableFileText(text) {
 export function copyFileBtn(text, ok = "Copiado") {
   const payload = copyableFileText(text);
   if (!payload) return "";
-  return el("button", {
-    type: "button",
-    class: "btn ghost small icon",
-    html: ICON.copy + "<span>Copiar</span>",
-    onclick: (e) => copyText(e, payload, ok),
-  });
+  return copyBtn(payload, { label: "Copiar", ok: ok || "Copiado" });
 }
 
 export function noteMark(note) {
   const t = String(note || "").trim();
   if (!t) return "";
-  return el("button", {
-    type: "button",
+  return el("span", {
     class: "prompt-mark",
     title: t,
-    onclick: (e) => copyPrompt(e, t),
-  }, "Prompt");
+    "aria-label": "Tiene nota del operador",
+    html: ICON.doc,
+  });
 }
 
 export function isCtf(r) {

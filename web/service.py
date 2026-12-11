@@ -27,6 +27,7 @@ from internal.inbox import (
 from internal.jobs import write_steer
 from internal.report import _is_noise_argv, load_findings
 from internal.conscience import public_status
+from internal.telemetry import _ESTADOS_CERRADOS
 from web.cachedisco import Cache
 from internal.netscope import VIAS_DIRECTAS, clasificar as clasificar_red, es_del_harness, privada_fuera
 from internal.flagspec import build_contract, clean_flags, finding_is_draft, load_contract
@@ -78,6 +79,9 @@ SYSTEM_NAMES = {
 # Con contraseñas o rutas del host: ni se listan ni se sirven. .serve (servidor OpenCode),
 # .ssh-jump.json (contraseña SSH del salto), configuración de Cursor y backend del juez (runs viejos)
 _CACHE_DETALLE = Cache("cache-detalle.json")
+# Red y Findings de un run cerrado: releen consola y .audit enteros (segundos en runs largos).
+_CACHE_RED = Cache("cache-red.json")
+_CACHE_FINDINGS = Cache("cache-findings.json")
 
 
 def _host_de_target(t: str) -> str:
@@ -235,6 +239,7 @@ class RunManager:
         self._findings_stats_cache: dict[str, tuple] = {}
         self._ctf_got_cache: dict[str, tuple] = {}
         self._mission_cache: dict[str, tuple] = {}
+        self._secrets_cache: dict[str, tuple[tuple, list[dict]]] = {}
         self._mission_lock = threading.Lock()
         self._detail_cache: dict[str, tuple] = {}
         self._detail_locks: dict[str, threading.Lock] = {}
@@ -1225,6 +1230,29 @@ class RunManager:
             _CACHE_DETALLE.guardar(run_id, firma_run(root, host), host, datos)
             return datos
 
+    def _de_cache_si_cerrado(self, cache: Cache, run_id: str, clave: str, calcular: Any) -> Any:
+        """Como _detalle_terminado, para otras vistas; con el run vivo se calcula siempre."""
+        from internal.conscience import host_dir
+        from web.cachedisco import firma_fichero, firma_run
+
+        root = self.cfg.runs_dir() / run_id
+        meta = self._read_json(root / "meta.json") or {}
+        if str(meta.get("status") or "") != "ended":
+            return calcular()
+        host = host_dir(root)
+
+        # La clave va en la firma: en disco hay un fichero por vista y no por clave.
+        def firma() -> str:
+            return f"{clave}|{firma_run(root, host)}|{firma_fichero(root / '.audit' / 'commands.jsonl')}"
+
+        with self._detalle_lock(f"{run_id}:{clave}"):
+            datos = cache.leer(clave, firma(), host)
+            if datos is not None:
+                return datos
+            datos = calcular()
+            cache.guardar(clave, firma(), host, datos)
+            return datos
+
     def _detalle_lock(self, run_id: str) -> threading.Lock:
         with self._stats_lock:
             lock = self._detail_locks.get(run_id)
@@ -1444,6 +1472,40 @@ class RunManager:
         sig.append(("findings", RunManager._findings_signature(root)))
         return tuple(sig)
 
+    def _secrets_signature(self, root: Path, identities: list) -> tuple:
+        """Firma ligera solo de findings/, loot/, accounts.json y ctf.json (NUNCA events.jsonl)."""
+        sig: list = list(self._file_sig(root, ("accounts.json", "ctf.json")))
+        sig.append(("findings", self._findings_signature(root)))
+        loot = root / "loot"
+        if loot.is_dir() and not loot.is_symlink():
+            try:
+                items = []
+                for p in sorted(loot.iterdir(), key=lambda x: x.name):
+                    if p.is_file() and not p.is_symlink():
+                        st = p.stat()
+                        items.append((p.name, st.st_mtime_ns, st.st_size))
+                sig.append(("loot", tuple(items)))
+            except OSError:
+                pass
+        sig.append(("id_n", len(identities)))
+        return tuple(sig)
+
+    def _secrets_cached(self, root: Path, identities: list) -> list[dict]:
+        key = str(root)
+        sig = self._secrets_signature(root, identities)
+        with self._stats_lock:
+            hit = self._secrets_cache.get(key)
+            if hit and hit[0] == sig:
+                return hit[1]
+        from internal.report.secretos import extraer_secretos
+
+        res = extraer_secretos(root, load_findings(root), identities)
+        with self._stats_lock:
+            self._secrets_cache[key] = (sig, res)
+            if len(self._secrets_cache) > 128:
+                self._secrets_cache.pop(next(iter(self._secrets_cache)))
+        return res
+
     def _mission_signature(self, root: Path) -> tuple:
         sig = self._file_sig(root, ("engagement.json", "events.jsonl", "ctf.json", "brief.json", "meta.json"))
         sig.append(("findings", self._findings_signature(root)))
@@ -1467,6 +1529,12 @@ class RunManager:
             from internal.mission import mission_view
 
             view = mission_view(root, ctf=ctf)
+            try:
+                nb = view.get("notebook")
+                if isinstance(nb, dict):
+                    nb["secrets"] = self._secrets_cached(root, nb.get("identities") or [])
+            except Exception:
+                pass
             with self._stats_lock:
                 self._mission_cache[key] = (sig, view, time.monotonic())
                 if len(self._mission_cache) > 128:
@@ -1561,7 +1629,10 @@ class RunManager:
             # Flags van al contrato CTF, no al recuento ni a la pestaña Findings.
             if str(data.get("kind") or "").lower() == "flag":
                 continue
-            st = str(data.get("status") or "")
+            st = str(data.get("status") or "").strip().lower()
+            # Refutada: hipótesis descartada con prueba; ni probada ni sospechosa.
+            if st in _ESTADOS_CERRADOS:
+                continue
             if st == "proven":
                 proven += 1
             else:
@@ -1605,6 +1676,13 @@ class RunManager:
             return {}
 
     def findings(self, run_id: str) -> list[dict]:
+        if not (self.cfg.runs_dir() / run_id).is_dir():
+            return []
+        return self._de_cache_si_cerrado(
+            _CACHE_FINDINGS, run_id, f"{run_id}:findings", lambda: self._findings_sin_cache(run_id)
+        )
+
+    def _findings_sin_cache(self, run_id: str) -> list[dict]:
         root = self.cfg.runs_dir() / run_id
         items = load_findings(root)
         try:
@@ -1729,9 +1807,12 @@ class RunManager:
         return self.cfg.runs_dir() / run_id
 
     def state_md(self, run_id: str) -> str:
-        from web.safeio import read_contained_text
+        from internal.escritura import leer_estado
 
-        return read_contained_text(self.cfg.runs_dir() / run_id, "STATE.md")
+        root = self.cfg.runs_dir() / run_id
+        if run_id in {"", ".", ".."} or "/" in run_id or not root.is_dir() or root.is_symlink():
+            return ""
+        return leer_estado(root)
 
     def activity(self, run_id: str, *, part: str = "all") -> dict:
         root = self.cfg.runs_dir() / run_id
@@ -1748,6 +1829,12 @@ class RunManager:
                 "downloads": [],
                 "counts": {"commands": len(commands), "tools": 0, "net": 0, "dns": 0, "downloads": 0},
             }
+        vista = "network" if part == "network" else "all"
+        return self._de_cache_si_cerrado(
+            _CACHE_RED, run_id, f"{run_id}:{vista}", lambda: self._activity_completa(run_id, root, vista)
+        )
+
+    def _activity_completa(self, run_id: str, root: Path, part: str) -> dict:
         targets = self._targets_of(root)
         commands: list[dict] = []
         tool_counts: dict[str, int] = {}
@@ -1805,12 +1892,20 @@ class RunManager:
                 alines = audit.read_text(encoding="utf-8", errors="replace").splitlines()
             except OSError:
                 alines = []
+            # Un bucle del agente deja miles de líneas iguales: cada argv una vez, con su primer ts.
+            vistos: set[str] = set()
             for raw in alines:
                 try:
                     rec = json.loads(raw)
                 except json.JSONDecodeError:
                     continue
-                argv = self._useful_argv(rec.get("argv") or rec.get("cmd"))
+                if not isinstance(rec, dict):
+                    continue
+                bruto = str(rec.get("argv") or rec.get("cmd") or "")
+                if bruto in vistos or not _NET_CALL_RE.search(bruto):
+                    continue
+                vistos.add(bruto)
+                argv = self._useful_argv(bruto)
                 if argv and _NET_CALL_RE.search(argv):
                     extra_argv.append((argv, str(rec.get("ts") or "")))
 
@@ -2671,7 +2766,7 @@ class RunManager:
             if name.endswith(".json") and len(parts) == 2:
                 return "finding"
             return "evidence"
-        if top == ".audit":
+        if top in {".audit", ".doc-backup"}:
             return "system"
         if name in {
             "STATE.md",

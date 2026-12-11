@@ -202,6 +202,7 @@ export const ICON = {
   doc: '<svg viewBox="0 0 24 24" class="ic"><path d="M6 3h8l4 4v14H6z"/><path d="M14 3v4h4"/></svg>',
   download: '<svg viewBox="0 0 24 24" class="ic"><path d="M12 4v11M7 11l5 5 5-5M5 20h14"/></svg>',
   copy: '<svg viewBox="0 0 24 24" class="ic"><rect x="9" y="9" width="11" height="11" rx="2"/><path d="M5 15V5h10"/></svg>',
+  check: '<svg viewBox="0 0 24 24" class="ic"><path d="M5 13l4 4L19 7"/></svg>',
   refresh: '<svg viewBox="0 0 24 24" class="ic"><path d="M20 11a8 8 0 1 0-2 5"/><path d="M20 5v6h-6"/></svg>',
   plus: '<svg viewBox="0 0 24 24" class="ic"><path d="M12 5v14M5 12h14"/></svg>',
   trash: '<svg viewBox="0 0 24 24" class="ic"><path d="M4 7h16M9 7V4h6v3M6 7l1 13h10l1-13"/></svg>',
@@ -286,6 +287,62 @@ export function toast(msg, kind = "") {
   const t = el("div", { class: "toast " + kind }, msg);
   $("#toast-root").appendChild(t);
   setTimeout(() => { t.style.opacity = "0"; t.style.transform = "translateX(20px)"; setTimeout(() => t.remove(), 300); }, 3200);
+}
+
+export async function copyToClipboard(text, okMsg = "Copiado") {
+  const raw = String(text ?? "");
+  if (!raw.trim()) return false;
+  try {
+    if (navigator.clipboard && navigator.clipboard.writeText) {
+      await navigator.clipboard.writeText(raw);
+    } else {
+      const ta = el("textarea", { style: "position:fixed;left:-9999px;top:0" });
+      ta.value = raw;
+      document.body.appendChild(ta);
+      ta.select();
+      const copied = document.execCommand("copy");
+      ta.remove();
+      if (!copied) throw new Error("copy failed");
+    }
+    if (okMsg) toast(okMsg, "ok");
+    return true;
+  } catch {
+    toast("No se pudo copiar", "err");
+    return false;
+  }
+}
+
+export function copyBtn(textOrFn, opts = {}) {
+  const label = opts.label ?? "";
+  const ok = opts.ok ?? "Copiado";
+  const title = opts.title || (label ? label : "Copiar");
+  const extraClass = opts.className ? " " + opts.className : "";
+  const iconOnly = !label;
+  const cls = "copy-btn" + (iconOnly ? " icon-only" : "") + extraClass;
+  const btn = el("button", {
+    type: "button",
+    class: cls,
+    title,
+    "aria-label": title,
+  });
+  const setIdle = () => {
+    btn.classList.remove("copied");
+    btn.innerHTML = ICON.copy + (label ? `<span>${esc(label)}</span>` : "");
+  };
+  setIdle();
+  let timer = null;
+  btn.addEventListener("click", async (e) => {
+    e.stopPropagation();
+    const raw = typeof textOrFn === "function" ? await textOrFn() : textOrFn;
+    if (!raw || !String(raw).trim()) return;
+    const done = await copyToClipboard(raw, ok);
+    if (!done) return;
+    btn.classList.add("copied");
+    btn.innerHTML = ICON.check + (label ? "<span>Copiado</span>" : "");
+    if (timer) clearTimeout(timer);
+    timer = setTimeout(setIdle, 1600);
+  });
+  return btn;
 }
 
 export function closeStreams() {

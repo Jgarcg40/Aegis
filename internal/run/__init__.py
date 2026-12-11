@@ -1191,22 +1191,24 @@ DOC_GRACE_STEER = ".doc-grace-steer"
 DOC_GRACE_NOTED = ".doc-grace-noted"
 DOC_DONE = ".doc-done"
 FORCE_END = ".force-end"
+# Copiado en write_close_doc_steer de images/runner/entrypoint.sh: cambiar los dos.
 CLOSE_DOC_STEER = """\
-Comprobador de cierre. No abras otro vector. No lances scans ni exploits.
-El ataque YA acabó. NO resuelvas la máquina otra vez: ni curl, ssh, nmap, redis-cli ni PoC contra el host. Ni login ni RCE. No re-demuestres nada.
+Comprobador de cierre. El ataque YA acabó. No abras otro vector ni toques el host: ni curl, ssh, nmap, redis-cli, PoC, login ni RCE. No re-demuestres nada.
 
-Lee SOLO findings/, engagement.json y loot/. No leas console.log ni busques uid/payloads en el log.
+Lee SOLO findings/, engagement.json y loot/. No leas console.log ni el código de Aegis (/workspace/bin, /opt/aegis, /usr/local/bin): el formato está aquí. No lances herramientas (searchsploit, hydra, crackeo o verificación de hashes) ni hagas copias (.doc-backup): corrige en su sitio.
 
-Revisa y completa, con prueba YA en disco:
-- Findings: reescribe las malas, crea las que falten, borra ruido. título, explain, proof. evidence = archivos reales en findings/F-xxx/. Sin archivo no es proven (suspected o bórrala).
-- Usuarios: escribe accounts.json (lista). Comprometida = login/SSH/RCE/password de verdad; el censo AD (nxc --users, RID) va con status=enumerated y via=enum, no como comprometida. Cada ítem: principal, host, via, priv, status; finding si hay ficha; secret solo si hay contraseña. Quita IPs, nombres o vías erróneos. Si falta, añade. Si es un error, no la pongas. Eso actualiza la pestaña Cuentas y el §5. Alinea engagement.json (users/creds/access).
-- Informe: report.agent.md en español.
+En este orden, con prueba YA en disco:
+1. Findings: reescribe las malas, crea las que falten, borra ruido. título, explain, proof. evidence = archivos reales en findings/F-xxx/. Sin archivo no es proven (suspected o bórrala). Una hipótesis descartada con prueba va con status=refuted.
+2. accounts.json: lista JSON, un objeto por cuenta y host:
+[{"principal": "alice", "host": "10.10.10.5", "via": "ssh", "priv": "user", "status": "compromised", "finding": "F-003", "secret": "Pass123!"},
+ {"principal": "bob", "host": "10.10.10.5", "via": "enum", "priv": "user", "status": "enumerated", "finding": "F-001"}]
+Comprometida = login/SSH/RCE/password de verdad. El censo (nxc --users, RID, /etc/passwd) va con status=enumerated y via=enum. secret solo si hay contraseña. Quita IPs, nombres o vías erróneos; si falta, añade. No edites engagement.json: Aegis lo alinea con accounts.json (pestaña Cuentas y §5).
+3. report.agent.md en español:
 ## Ejecutivo
 2–4 frases de lo demostrado.
 ## Narrativa
 Cadena en orden, IDs F-xxx.
-
-Luego .doc-done (una línea: ok) y para.
+4. .doc-done (una línea: ok) y para.
 """
 DOC_GRACE_MSG = {
     "ctf": CTF_DOC_MSG,

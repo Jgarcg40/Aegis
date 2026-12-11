@@ -40,29 +40,41 @@ def _replace_text(path: Path, text: str) -> None:
     path.write_text(text, encoding="utf-8")
 
 
-REPORT_PROSE_SYS = """Eres el redactor del informe de una auditoría de seguridad AUTORIZADA
-(laboratorio/CTF, permiso explícito del operador, un solo host). Redactas documentación
-DEFENSIVA de un ataque que YA ocurrió, para que el operador lo entienda y lo remedie. No
-ejecutas nada ni das instrucciones ofensivas: solo describes, con rigor de auditor, lo que
-ya consta en los hallazgos y en los comandos del material.
+REPORT_PROSE_SYS = """Eres el redactor del informe técnico (estilo writeup reproducible + auditoría profesional)
+de una auditoría de seguridad AUTORIZADA. Redactas documentación técnica de un ataque que YA ocurrió
+para que cualquier ingeniero entienda cómo se logró la brecha, pueda replicarla con los artefactos
+reales y sepa exactamente cómo remediarla.
 
 Responde SOLO con JSON:
-{"executive":"...","narrative":"...","findings":[{"id":"F-001","what":"...","proof":"...","commands":["..."],"impact":"...","remediation":"..."}]}
+{
+  "executive": "...",
+  "narrative": "...",
+  "chain_order": ["F-002", "F-001", "..."],
+  "secrets": [{"type": "API Key|Salt|BD|Token|Clave privada|Flag CTF", "name": "...", "value": "...", "finding": "F-003"}],
+  "findings": [
+    {"id": "F-001", "prereq": "Ninguno o qué hallazgo/secreto previo se necesita", "what": "...", "steps_intro": "Explicación clara de cómo encadenar y reproducir el paso con los comandos y PoC reales", "proof": "...", "commands": ["..."], "impact": "...", "remediation": "..."}
+  ]
+}
 
-Reglas:
-- Español. La prosa la escribes TÚ: no copies plantillas ni el borrador del agente si omite eslabones.
+Reglas estrictas:
+- Español claro y técnico. Todo secreto real hallado va EN CLARO (nunca censures ni pongas [redactado]).
 - Usa TODOS los hallazgos del material (cada ID F-xxx). No omitas flags, credenciales ni privesc.
-- No inventes CVE, IPs, flags, cuentas, comandos ni hallazgos que no estén en el material.
-- executive: 3 a 5 frases (qué se demostró, impacto, cadena completa de principio a fin, flags).
-- narrative: un párrafo por eslabón, en orden causal (entrada → credenciales/acceso → privesc → flags),
-  citando IDs (F-001…). Cada párrafo cuenta QUÉ falló, CÓMO se demostró (comando o artefacto que SÍ
-  funcionó, no fuzz/recon fallido) y QUÉ se obtuvo. Sin listas numeradas.
-- findings: UNA entrada por cada F-xxx. Estilo writeup/auditoría real:
-  what = el fallo concreto; proof = comando o salida que lo demuestra; commands = 1-4 comandos
-  REALES del material (PoC, ssh, inspector, cat de flag), nunca curls de enumeración ciega;
-  impact = qué se obtuvo; remediation = control concreto para ESTE fallo, no «aplicar el parche
-  o control que elimine la causa raíz».
-- No copies inglés. No pongas markdown de tablas. No dejes un hallazgo en una sola frase telegráfica.
+- NUNCA inventes comandos, secretos, CVEs, IPs, flags ni cuentas que no estén literalmente en el material.
+  En commands pon SOLO comandos reales del material (sin inventar flags ni reescribir sintaxis nueva);
+  Aegis limpiará las rutas internas del contenedor y embeberá las PoCs desde disco.
+- chain_order: lista de IDs F-xxx en el orden cronológico/causal en que alguien debe reproducir la brecha
+  (recon → acceso inicial → credenciales/pivote → escalada → flags al final).
+- secrets: SOLO valores literales extraídos en el material que NO sean simples logins de usuario
+  (p. ej. OPENAI_API_KEY, SECRET_SALT, DBPASS, des_key, tokens, claves privadas). Aegis descartará
+  cualquier valor que no aparezca literalmente en disco.
+- executive: 3 a 5 frases (qué se demostró, impacto real, límites reales, cadena completa y flags si aplica).
+- narrative: un párrafo por eslabón en orden causal citando IDs (F-001…). Explica qué falló, cómo se
+  aprovechó y qué desbloqueó para el siguiente paso.
+- findings: UNA entrada por cada F-xxx.
+  prereq = prerrequisito exacto; what = causa raíz concreta; steps_intro = guía clara alrededor de los
+  comandos reales y la PoC; proof = resultado/salida que lo demuestra; impact = impacto real;
+  remediation = corrección técnica específica para ESTE fallo concreto (nunca plantillas genéricas).
+- No copies inglés. No pongas markdown de tablas.
 """
 
 
@@ -136,10 +148,20 @@ def apply_agent_close_prose(out_dir: Path) -> bool:
     if not exec_txt and not narr_txt:
         return False
     if exec_txt:
-        md = _swap_between(md, "## 1. Resumen ejecutivo", "### 1.1 Inventario de hallazgos", exec_txt)
+        if "## 2. Inventario de hallazgos" in md:
+            md = _swap_between(md, "## 1. Resumen ejecutivo", "## 2. Inventario de hallazgos", exec_txt)
+        else:
+            md = _swap_between(md, "## 1. Resumen ejecutivo", "### 1.1 Inventario de hallazgos", exec_txt)
     if narr_txt:
-        start = "## 3. Narrativa del ataque" if "## 3. Narrativa del ataque" in md else "## 3. Narrativa de red"
-        md = _swap_between(md, start, "## 4. Hallazgos demostrados", narr_txt)
+        for st_h, end_h in (
+            ("## 4. Narrativa de la brecha", "## 5. Walkthrough reproducible"),
+            ("## 4. Narrativa de red", "## 5. Walkthrough reproducible"),
+            ("## 3. Narrativa del ataque", "## 4. Hallazgos demostrados"),
+            ("## 3. Narrativa de red", "## 4. Hallazgos demostrados"),
+        ):
+            if st_h in md and end_h in md:
+                md = _swap_between(md, st_h, end_h, narr_txt)
+                break
     _replace_text(dest, md)
     return True
 
@@ -300,7 +322,11 @@ def _apply_ai_finding_cards(md: str, cards: list, out_dir: Path | None = None) -
         fid = str(card.get("id") or "").strip()
         if not re.fullmatch(r"F-\d+", fid):
             continue
+        from internal.report.pocs import limpiar_comando_repro, notas_reproducibilidad
+
+        prereq = str(card.get("prereq") or "").strip()
         what = str(card.get("what") or "").strip()
+        steps_intro = str(card.get("steps_intro") or "").strip()
         proof = str(card.get("proof") or "").strip()
         impact = str(card.get("impact") or "").strip()
         rem = str(card.get("remediation") or "").strip()
@@ -308,15 +334,15 @@ def _apply_ai_finding_cards(md: str, cards: list, out_dir: Path | None = None) -
         cmds: list[str] = []
         if isinstance(raw_cmds, list):
             for c in raw_cmds:
-                s = " ".join(str(c).split())
-                if s:
-                    cmds.append(s[:240])
-        if not (what or proof or cmds or impact or rem):
+                s = limpiar_comando_repro(" ".join(str(c).split()), fid)
+                if s and s not in cmds:
+                    cmds.append(s[:260])
+        if not (what or proof or cmds or impact or rem or steps_intro):
             continue
         pat = re.compile(
             rf"(### {re.escape(fid)} —[^\n]*\n\n(?:\|[^\n]*\n){{3}}\n)"
             r"(.*?)"
-            r"(?=\n\*\*Evidencia\.\*\*)",
+            r"(?=\n\*\*(?:Código de la PoC|Evidencia)\.\*\*)",
             re.S,
         )
         m = pat.search(md)
@@ -324,22 +350,71 @@ def _apply_ai_finding_cards(md: str, cards: list, out_dir: Path | None = None) -
             continue
         kind_head = "**Qué se capturó.**" if "**Qué se capturó.**" in m.group(2) else "**Qué falló.**"
         cmds_md = "\n".join(f"- `{c}`" for c in cmds[:6]) if cmds else "- _(sin comando distinto del proof)_"
+        _ai_notes = notas_reproducibilidad(cmds[:6], out_dir)
+        if _ai_notes:
+            cmds_md += "\n\n" + "\n".join(f"> {n}" for n in _ai_notes)
         repro_md = ""
         if out_dir is not None and fid in fmap:
             try:
-                repro_md = _finding_repro_md(_finding_repro(fmap[fid], out_dir, limit=4))
+                repro_md = _finding_repro_md(_finding_repro(fmap[fid], out_dir, limit=3), fid=fid)
             except Exception:
                 repro_md = ""
+        prereq_block = f"**Prerrequisito.** {prereq}\n\n" if prereq else ""
+        steps_block = f"**Cómo reproducirlo.** {steps_intro}\n\n" if steps_intro else ""
+        proof_rendered = _codigo_md(proof) if proof else "—"
         body = (
+            f"{prereq_block}"
             f"{kind_head} {what or '—'}\n\n"
-            f"**Prueba.** {proof or '—'}\n\n"
-            f"**Comandos clave.**\n\n{cmds_md}\n\n"
+            f"{steps_block}"
+            f"**Prueba / resultado esperado.** {proof_rendered}\n\n"
+            f"**Comandos reales ejecutados.**\n\n{cmds_md}\n\n"
             f"{repro_md}"
             f"**Impacto.** {impact or '—'}\n\n"
             f"**Remediación.** {rem or '—'}\n"
         )
         md = pat.sub(lambda mm, b=body: mm.group(1) + "\n" + b + "\n", md, count=1)
     return md
+
+
+def _reordenar_fichas_md(md: str, chain_order: list[str]) -> str:
+    """Reordena las fichas `### F-xxx — ...` dentro de §5 Walkthrough reproducible según
+    chain_order (ya validado contra los IDs reales). Conserva intactas las demás fichas."""
+    if not md or not chain_order:
+        return md
+    start_h = "## 5. Walkthrough reproducible"
+    end_h = "## 6. Cobertura y vías descartadas"
+    i = md.find(start_h)
+    j = md.find(end_h)
+    if i < 0 or j <= i:
+        return md
+    sec = md[i + len(start_h) : j]
+    m_first = re.search(r"^### F-\d+ —", sec, re.M)
+    if not m_first:
+        return md
+    intro = sec[: m_first.start()].strip()
+    rest = sec[m_first.start() :]
+    parts = re.split(r"(?=^### F-\d+ —)", rest, flags=re.M)
+    blocks: list[tuple[str, str]] = []
+    for blk in parts:
+        blk_s = blk.strip()
+        if not blk_s:
+            continue
+        m_id = re.match(r"^### (F-\d+) —", blk_s)
+        blocks.append((m_id.group(1) if m_id else "", blk_s))
+    by_id = {fid: blk for fid, blk in blocks if fid}
+    ordered: list[str] = []
+    used: set[str] = set()
+    for fid in chain_order:
+        if fid in by_id and fid not in used:
+            ordered.append(by_id[fid])
+            used.add(fid)
+    for fid, blk in blocks:
+        if not fid or fid not in used:
+            ordered.append(blk)
+            if fid:
+                used.add(fid)
+    new_sec = (f"\n\n{intro}\n\n" if intro else "\n\n") + "\n\n".join(ordered) + "\n\n"
+    return md[: i + len(start_h)] + new_sec + md[j:]
 
 
 def polish_report_prose(
@@ -389,36 +464,110 @@ def polish_report_prose(
         exec_txt = str(data.get("executive") or "").strip()
         narr_txt = str(data.get("narrative") or "").strip()
         cards = data.get("findings") if isinstance(data.get("findings"), list) else []
-        return exec_txt, narr_txt, cards
+        prop_secrets = data.get("secrets") if isinstance(data.get("secrets"), list) else []
+        chain_ord = data.get("chain_order") if isinstance(data.get("chain_order"), list) else []
+        return exec_txt, narr_txt, cards, prop_secrets, chain_ord
 
     extra = {}
     if llm is None:
         extra["max_tokens"] = 8000
-    exec_txt, narr_txt, cards = _invoke(fn, **extra)
+    exec_txt, narr_txt, cards, prop_secrets, chain_ord = _invoke(fn, **extra)
     if not exec_txt and not narr_txt and llm is None:
         # Si el principal no redacta, la misma regla que en el run: el respaldo, si lo hay.
         backup, backup_h = _backup_backend(out_dir)
         if backup:
             from internal.conscience import call_llm_text as _cllm
 
-            exec_txt, narr_txt, cards = _invoke(_cllm, model=backup, harness=backup_h, max_tokens=8000)
+            exec_txt, narr_txt, cards, prop_secrets, chain_ord = _invoke(
+                _cllm, model=backup, harness=backup_h, max_tokens=8000
+            )
     if not exec_txt and not narr_txt:
         return False
     if exec_txt:
-        md = _swap_between(md, "## 1. Resumen ejecutivo", "### 1.1 Inventario de hallazgos", exec_txt)
+        if "## 2. Inventario de hallazgos" in md:
+            md = _swap_between(md, "## 1. Resumen ejecutivo", "## 2. Inventario de hallazgos", exec_txt)
+        else:
+            md = _swap_between(md, "## 1. Resumen ejecutivo", "### 1.1 Inventario de hallazgos", exec_txt)
     if narr_txt:
-        start = "## 3. Narrativa del ataque" if "## 3. Narrativa del ataque" in md else "## 3. Narrativa de red"
-        md = _swap_between(md, start, "## 4. Hallazgos demostrados", narr_txt)
+        for st_h, end_h in (
+            ("## 4. Narrativa de la brecha", "## 5. Walkthrough reproducible"),
+            ("## 4. Narrativa de red", "## 5. Walkthrough reproducible"),
+            ("## 3. Narrativa del ataque", "## 4. Hallazgos demostrados"),
+            ("## 3. Narrativa de red", "## 4. Hallazgos demostrados"),
+        ):
+            if st_h in md and end_h in md:
+                md = _swap_between(md, st_h, end_h, narr_txt)
+                break
+
+    from internal.report.secretos import extraer_secretos, tabla_cuentas_y_secretos_md
+
+    ids_rep = _identities_for_report(out_dir)
+    verified_secrets = extraer_secretos(out_dir, findings, ids_rep, propuestos=prop_secrets)
+    if verified_secrets and "## 3. Cuentas y secretos extraídos" in md:
+        sec3_end = (
+            "## 4. Narrativa de la brecha"
+            if "## 4. Narrativa de la brecha" in md
+            else ("## 4. Narrativa de red" if "## 4. Narrativa de red" in md else "## 4. Hallazgos demostrados")
+        )
+        if sec3_end in md:
+            md = _swap_between(md, "## 3. Cuentas y secretos extraídos", sec3_end, tabla_cuentas_y_secretos_md(ids_rep, verified_secrets))
+
+    ai_rems: dict[str, str] = {}
     if cards:
         md = _apply_ai_finding_cards(md, cards, out_dir)
+        for c in cards:
+            if isinstance(c, dict):
+                fid = str(c.get("id") or "").strip()
+                rem = str(c.get("remediation") or "").strip()
+                if fid and rem and len(rem) > 25 and _GENERIC_REMED.lower() not in rem.lower():
+                    ai_rems[fid] = rem
+    if ai_rems:
+        enriched_proven = []
+        for f in findings:
+            if str(f.get("status") or "").lower() == "proven":
+                fid = str(f.get("id") or "")
+                enriched_proven.append({**f, "remediation": ai_rems.get(fid) or f.get("remediation") or ""})
+        new_recs = _recommendations(enriched_proven, identities=ids_rep)
+        for rec_h, next_h in (
+            ("## 7. Plan de remediación priorizado", "## 8. Alcance, métricas y anexos"),
+            ("## 7. Recomendaciones priorizadas", "## 8. Métricas del engagement"),
+        ):
+            if rec_h in md and next_h in md:
+                md = _swap_between(md, rec_h, next_h, new_recs)
+                break
+
+    valid_ids = {str(f.get("id") or "") for f in findings if f.get("id")}
+    clean_chain: list[str] = []
+    for x in chain_ord:
+        fid = str(x).strip() if isinstance(x, str) else ""
+        if fid and fid in valid_ids and fid not in clean_chain:
+            clean_chain.append(fid)
+    if clean_chain:
+        md = _reordenar_fichas_md(md, clean_chain)
+
+    from internal.report.secretos import censurar_claves_aegis, censurar_objeto_aegis, claves_propias_aegis
+
+    propias = claves_propias_aegis(out_dir)
+    md = censurar_claves_aegis(md, propias)
     _replace_text(path, md)
     js = out_dir / "report.json"
-    if js.is_file() and exec_txt:
+    if js.is_file():
         data = _read_json(js)
         if isinstance(data, dict):
-            data["executive_summary"] = exec_txt
+            if exec_txt:
+                data["executive_summary"] = exec_txt
             if narr_txt:
                 data["narrative"] = narr_txt
+            if verified_secrets:
+                data["secrets"] = verified_secrets
+            if clean_chain:
+                data["chain_order"] = clean_chain
+            if ai_rems:
+                for key in ("findings_proven", "findings_suspected"):
+                    for item in data.get(key) or []:
+                        if isinstance(item, dict) and item.get("id") in ai_rems:
+                            item["remediation"] = ai_rems[item["id"]]
+            data = censurar_objeto_aegis(data, propias)
             _replace_text(js, json.dumps(data, indent=2, ensure_ascii=False) + "\n")
     return True
 
@@ -592,7 +741,7 @@ def _live_report_ids(out_dir: Path) -> set[str]:
 
 def _snapshot_report_ids(data: dict[str, Any]) -> set[str]:
     ids: set[str] = set()
-    for key in ("findings_proven", "findings_suspected"):
+    for key in ("findings_proven", "findings_suspected", "findings_refuted"):
         for f in data.get(key) or []:
             if isinstance(f, dict) and f.get("id"):
                 ids.add(str(f["id"]))
@@ -671,8 +820,16 @@ def render_json(
     findings = _reportable(findings)
     proven, suspected, flags, defects = _split_findings(findings)
     ids = identities if identities is not None else _identities_for_report(out_dir)
-    return {
+    from internal.report.pocs import resolver_titulo_objetivo
+    from internal.report.secretos import censurar_objeto_aegis, claves_propias_aegis, extraer_secretos
+
+    target_title, primary_target = resolver_titulo_objetivo(out_dir, run_id, brief, findings)
+    secretos = extraer_secretos(out_dir, findings, ids)
+    propias = claves_propias_aegis(out_dir)
+    payload = {
         "run_id": run_id,
+        "title": target_title,
+        "primary_target": primary_target,
         "generated_at": datetime.now(timezone.utc).isoformat(),
         "mode": mode,
         "model": model,
@@ -682,15 +839,18 @@ def render_json(
         "risk_rating": _risk_rating(proven),
         "findings_proven": [{**f, "remediation": _remediation(f)} for f in proven],
         "findings_suspected": [{**f, "remediation": _remediation(f)} for f in suspected],
+        "findings_refuted": _refuted(findings),
         "identities": [
-            {k: v for k, v in i.items() if k != "secret"}
+            dict(i)
             for i in ids
             if i.get("status") == "compromised"
         ],
+        "secrets": secretos,
         "counts": {
             "defects": len(defects),
             "flags": len(flags),
             "suspected": len(suspected),
+            "refuted": len(_refuted(findings)),
             "accounts": sum(1 for i in ids if i.get("status") == "compromised"),
         },
         "timeline": _timeline(events),
@@ -702,6 +862,7 @@ def render_json(
             {"id": f.get("id"), "paths": f.get("evidence") or []} for f in findings
         ],
     }
+    return censurar_objeto_aegis(payload, propias)
 
 
 def render_markdown(
@@ -727,10 +888,15 @@ def render_markdown(
     ids = identities if identities is not None else _identities_for_report(out_dir)
     n_acct = sum(1 for i in ids if i.get("status") == "compromised")
     show_accounts = mode != "net" or bool(brief.get("exploit_mgmt"))
+    from internal.report.pocs import resolver_titulo_objetivo
+    from internal.report.secretos import extraer_secretos, tabla_cuentas_y_secretos_md
+
+    target_title, _primary_target = resolver_titulo_objetivo(out_dir, run_id, brief, findings)
+    secretos = extraer_secretos(out_dir, findings, ids)
     targets = brief.get("targets") or []
     scope = "\n".join(
-        f"- `{t.get('raw') or t.get('value')}` ({t.get('kind')})" for t in targets
-    ) or "- (sin scope en brief)"
+        f"  - `{t.get('raw') or t.get('value')}` ({t.get('kind')})" for t in targets
+    ) or "  - (sin scope especificado)"
     model = _model_label(out_dir, model)
     exec_sum = _executive(
         mode,
@@ -745,16 +911,21 @@ def render_markdown(
     downloads = _extract_downloads(cmds)
     story = _story_clusters(proven, cmds)
     narrative = _narrative(mode, story, out_dir)
-    # Orden ÚNICO en todo el informe: la secuencia del ataque (entrada → acceso →
-    # escalada → flags), la misma que la narrativa. Antes la tabla y las fichas iban
-    # por severidad y la narrativa por causa: tres órdenes distintos y sensación de
-    # desorden. Los IDs no son monótonos (se asignan al descubrir), así que el orden
-    # legible es el causal, no el numérico.
+
     proven_ordered = _causal_finding_order(proven, story)
-    table_findings = proven_ordered + [f for f in findings if f not in proven_ordered]
+
+    causal_pos = {id(f): idx for idx, f in enumerate(proven_ordered)}
+    def _sev_key(f: dict) -> tuple[int, int, int, str]:
+        st = str(f.get("status") or "").lower()
+        st_rank = 0 if st == "proven" else (1 if st != "refuted" else 2)
+        sev_rank = _SEV_ORDER.get(str(f.get("severity") or "info").lower(), 9)
+        c_rank = causal_pos.get(id(f), 10**6)
+        return (st_rank, sev_rank, c_rank, str(f.get("id") or ""))
+
+    table_findings = sorted(findings, key=_sev_key)
     table = _findings_table(table_findings)
     proven_md = "\n\n".join(_finding_audit(f, out_dir, cmds, downloads) for f in proven_ordered) or "_Ningún hallazgo demostrado._"
-    recs = _recommendations(proven, identities=ids)
+    recs = _recommendations(proven_ordered, identities=ids)
     anex = _appendix(out_dir, findings)
     toks = stats.get("tokens") or {}
     elapsed = stats.get("elapsed") or 0
@@ -774,100 +945,110 @@ def render_markdown(
         cost_f = float(cost)
     except (TypeError, ValueError):
         cost_f = 0.0
-    cost_s = f"{cost_f:.4f} USD" if cost_f else "no reportado"
+
+    metric_lines = [
+        f"- Duración: {elapsed_h}",
+        f"- Comandos ejecutados / herramientas: {stats.get('commands_count', 0)} / {stats.get('tools_count', 0)}",
+    ]
+    if tok_in or tok_out:
+        metric_lines.append(f"- Tokens entrada / salida: {tok_in:,} / {tok_out:,}")
+    if cost_f > 0:
+        metric_lines.append(f"- Coste reportado: {cost_f:.4f} USD")
+    metrics_md = "\n".join(metric_lines)
+
     if suspected:
         sus_md = "\n\n".join(_finding_audit(f, out_dir, cmds, downloads) for f in suspected)
     else:
-        sus_md = "_Ninguno._"
-    id_md = _identities_md(ids)
+        sus_md = "_Sin hipótesis pendientes._"
+    refutadas = _refuted(findings)
+    if refutadas:
+        sus_md += (
+            "\n\n### 6.1 Hipótesis descartadas con prueba\n\n"
+            "Comprobadas y negativas: no son vulnerabilidades, se documentan como cobertura.\n\n"
+            + "\n\n".join(_finding_audit(f, out_dir, cmds, downloads) for f in refutadas)
+        )
+
+    sec3_body = tabla_cuentas_y_secretos_md(ids if show_accounts else [], secretos)
     acct_row = f"| Cuentas comprometidas | {n_acct} |\n" if show_accounts else ""
+    sec_row = f"| Secretos extraídos (en claro) | {len(secretos)} |\n" if secretos else ""
+    op_note = _operator_note_line(brief.get("operator_note"))
+    op_note_line = f"- Nota del operador: {op_note}\n" if op_note and op_note != "(ninguna)" else ""
     lead = (
-        "Este documento describe la superficie de red demostrada desde el asiento, "
-        "cómo se vio y cómo remediarla."
+        "Este informe documenta la superficie de red demostrada, la evidencia verificada y las medidas de remediación."
         if mode == "net"
         else (
-            "Este documento describe lo que un atacante con el mismo scope pudo demostrar, "
-            "cómo lo hizo y cómo remediarlo."
+            "Este informe técnico documenta la intrusión demostrada paso a paso para facilitar su reproducción "
+            "y remediación. Todas las credenciales, secretos, claves y flags obtenidos se incluyen en claro."
         )
     )
-    sec3_title = "Narrativa de red" if mode == "net" else "Narrativa del ataque"
-    sec3_lead = (
-        "Una historia de visibilidad y misconfig de red. El detalle está en §4."
-        if mode == "net"
-        else "Una sola historia causal. El detalle (comandos, PoC, evidencia) está en §4, no se vuelve a copiar aquí."
-    )
-    sec5 = (
-        f"## 5. Cuentas comprometidas\n\n{id_md}\n\n"
-        if show_accounts
-        else ""
-    )
-    md = f"""# Informe de auditoría de seguridad — `{run_id}`
+    sec4_title = "Narrativa de red" if mode == "net" else "Narrativa de la brecha"
+    md = f"""# Informe técnico de intrusión — {target_title}
 
 | Campo | Valor |
 |-------|-------|
 | Fecha | {datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M UTC")} |
+| ID de ejecución | `{run_id}` |
 | Clasificación | Confidencial — solo destinatarios autorizados |
 | Modo | **{mode}** |
 | Modelo | `{model}` |
 | Duración | {elapsed_h} |
 | Riesgo global | **{risk}** |
-| Hallazgos (defectos / flags / hipótesis) | {len(defects)} / {len(flags)} / {len(suspected)} |
-{acct_row}
-{lead} Se genera al cierre (timeout, cancelación o flags CTF). No se inventa superficie que no esté en findings o evidencia. Contraseñas, hashes y flags van tal cual se obtuvieron.
+| Hallazgos (defectos / flags / hipótesis / descartadas) | {len(defects)} / {len(flags)} / {len(suspected)} / {len(refutadas)} |
+{acct_row}{sec_row}
+{lead}
 
 ## 1. Resumen ejecutivo
 
 {exec_sum}
 
-### 1.1 Inventario de hallazgos
+## 2. Inventario de hallazgos
 
 {table}
 
-## 2. Alcance
+## 3. Cuentas y secretos extraídos
 
-- Autorización: engagement autorizado (Aegis).
-- Activos:
-{scope}
-- Nota del operador: {_operator_note_line(brief.get("operator_note"))}
-- Fuera de alcance: cualquier host no listado, DoS y acciones no cubiertas por el modo {mode}.
+{sec3_body}
 
-## 3. {sec3_title}
-
-{sec3_lead}
+## 4. {sec4_title}
 
 {narrative}
 
-## 4. Hallazgos demostrados
+## 5. Walkthrough reproducible
 
-Ficha técnica de cada ID: fallo, prueba, loot, origen del PoC y remediación. No relee la narrativa. Las fichas `kind=flag` son cierre de contrato CTF, no un defecto aislado.
+Pasos técnicos en orden causal de ejecución. Cada ficha recoge la causa raíz, los comandos reales ejecutados (limpios de rutas internas), el código de las PoCs y la evidencia verificada.
 
 {proven_md}
 
-{sec5}## 6. Hallazgos no demostrados por completo
+## 6. Cobertura y vías descartadas
 
 {sus_md}
 
-## 7. Recomendaciones priorizadas
+## 7. Plan de remediación priorizado
 
 {recs}
 
-## 8. Métricas del engagement
+## 8. Alcance, métricas y anexos
 
-- Tokens entrada / salida: {tok_in} / {tok_out}
-- Coste reportado: {cost_s}
-- Comandos / herramientas: {stats.get("commands_count", 0)} / {stats.get("tools_count", 0)}
+### 8.1 Alcance y limitaciones
 
-## 9. Limitaciones
-
+- Activos evaluados:
+{scope}
+{op_note_line}- Fuera de alcance: cualquier host no listado, DoS y acciones no cubiertas por el modo {mode}.
 {_lim_md(mode, events, out_dir)}
 
-## 10. Anexos (evidencia)
+### 8.2 Métricas
 
-Rutas relativas a `data/runs/{run_id}/`. Un revisor debe poder repetir el hallazgo con estos archivos.
+{metrics_md}
+
+### 8.3 Anexos (artefactos en disco)
+
+Rutas relativas dentro del run (`data/runs/{run_id}/`) y del paquete reproducible `.zip`.
 
 {anex}
 """
-    return md
+    from internal.report.secretos import censurar_claves_aegis, claves_propias_aegis
+
+    return censurar_claves_aegis(md, claves_propias_aegis(out_dir))
 
 
 def _is_empty_finding(f: dict) -> bool:
@@ -1071,7 +1252,7 @@ _PEM_STRAY_RE = re.compile(r"-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----[^`\n]*")
 
 
 _PATH_Q_RE = re.compile(r"(?<![\w:/`])(/[A-Za-z0-9_./%\-]*\?[A-Za-z0-9_=&%.\-\[\]<>]+)")
-_PATH_SEG_RE = re.compile(r"(?<![\w:/`])(/[A-Za-z][A-Za-z0-9_.\-]*(?:/[A-Za-z0-9_.<>\-]+)+)")
+_PATH_SEG_RE = re.compile(r"(?<![\w:/`])(/[A-Za-z][A-Za-z0-9_.\-]*(?:/[A-Za-z0-9_.<>\-]+)+/?)")
 
 
 def _wrap_path(m: "re.Match") -> str:
@@ -1100,13 +1281,18 @@ def _autocode_md(text: str) -> str:
     (`/greet?name=`, `/status?debug=1`, `/notes/view`). No toca headings, tablas,
     citas, bloques cercados ni lo que ya está entre backticks."""
     out: list[str] = []
-    in_fence = False
+    valla = ""  # la que abrió el bloque: solo la misma (o más larga) lo cierra
     for line in text.split("\n"):
         s = line.lstrip()
-        if s.startswith("```"):
-            in_fence = not in_fence
+        m = re.match(r"`{3,}", s)
+        if m:
+            if not valla:
+                valla = m.group(0)
+            elif s.strip() == "`" * len(s.strip()) and len(s.strip()) >= len(valla):
+                valla = ""
             out.append(line)
             continue
+        in_fence = bool(valla)
         if in_fence or s.startswith("#") or s.startswith("|") or s.startswith(">"):
             out.append(line)
             continue
@@ -1115,13 +1301,9 @@ def _autocode_md(text: str) -> str:
 
 
 def _tidy_report_md(text: str) -> str:
-    """Limpia el markdown del informe: nunca incrusta material de clave privada
-    (ni entero ni el prefijo suelto que a veces cita el agente en la narrativa) y
-    formatea como código los endpoints/rutas sueltos para uniformidad visual."""
-    text = _PEM_BLOCK_RE.sub("[clave privada omitida]", text)
-    text = _PEM_STRAY_RE.sub("[clave privada omitida]", text)
-    text = _autocode_md(text)
-    return text
+    """Formatea como código los endpoints/rutas sueltos para uniformidad visual.
+    Respeta todos los secretos y claves privadas en claro."""
+    return _autocode_md(text)
 
 
 def _redact_report_file(out_dir: Path, findings: list) -> None:
@@ -1149,10 +1331,19 @@ def _vector_descartado(f: dict) -> bool:
     )
 
 
+def _es_refutada(f: dict) -> bool:
+    return str(f.get("status") or "").strip().lower() == "refuted"
+
+
+def _refuted(findings: list) -> list:
+    return [f for f in _reportable(findings) if _es_refutada(f)]
+
+
 def _split_findings(findings: list) -> tuple[list, list, list, list]:
     findings = _reportable(findings)
     proven = [f for f in findings if f.get("status") == "proven"]
-    suspected = [f for f in findings if f.get("status") != "proven"]
+    # refuted = descartada con prueba: no es una hipótesis pendiente (va en _refuted).
+    suspected = [f for f in findings if f.get("status") != "proven" and not _es_refutada(f)]
     flags = [f for f in proven if str(f.get("kind") or "").lower() == "flag"]
     defects = [f for f in proven if str(f.get("kind") or "").lower() != "flag"]
     return proven, suspected, flags, defects
@@ -1257,9 +1448,9 @@ def _executive(
     )
     if n_acct:
         bits.append(
-            f"Cuentas comprometidas: **{n_acct}** (detalle en §5, con el secreto si consta)."
+            f"Cuentas comprometidas: **{n_acct}** (detalle en §3, con secretos en claro)."
         )
-    bits.append("La historia va en §3; el detalle técnico (prueba, PoC, remediación) en §4.")
+    bits.append("La narrativa va en §4; el walkthrough reproducible (comandos, PoC, evidencia, remediación) en §5.")
     return " ".join(bits)
 
 
@@ -1277,20 +1468,41 @@ def _risk_rating(proven: list) -> str:
 
 
 def _causal_finding_order(proven: list[dict], story: list[dict]) -> list[dict]:
-    """Hallazgos en la secuencia del ataque: cada eslabón y, colgando de él, sus
-    capturas (flags). Lo no cubierto por la historia se añade al final en su orden."""
+    """Hallazgos en la secuencia causal del ataque: primero los defectos/eslabones
+    (con flags de usuario tras su eslabón) y las flags de root siempre tras la escalada."""
     ordered: list[dict] = []
     seen: set[int] = set()
+    root_flags: list[dict] = []
+
+    def _is_root_flag(f: dict) -> bool:
+        if str(f.get("kind") or "").lower() != "flag":
+            return False
+        blob = _finding_blob(f)
+        return "root.txt" in blob or "flag de root" in blob or "root flag" in blob
+
     for cl in story:
-        chain = [cl.get("lead")] + list(cl.get("loot") or [])
-        for f in chain:
-            if isinstance(f, dict) and id(f) not in seen:
-                seen.add(id(f))
-                ordered.append(f)
+        lead = cl.get("lead")
+        if isinstance(lead, dict) and id(lead) not in seen:
+            if _is_root_flag(lead):
+                root_flags.append(lead)
+            else:
+                ordered.append(lead)
+            seen.add(id(lead))
+        for loot_f in list(cl.get("loot") or []):
+            if isinstance(loot_f, dict) and id(loot_f) not in seen:
+                if _is_root_flag(loot_f):
+                    root_flags.append(loot_f)
+                else:
+                    ordered.append(loot_f)
+                seen.add(id(loot_f))
     for f in proven:
         if id(f) not in seen:
+            if _is_root_flag(f):
+                root_flags.append(f)
+            else:
+                ordered.append(f)
             seen.add(id(f))
-            ordered.append(f)
+    ordered.extend(root_flags)
     return ordered
 
 
@@ -1302,9 +1514,12 @@ def _findings_table(findings: list) -> str:
         "|----|-----------|------|--------|--------|--------|",
     ]
     for f in findings:
+        fid = str(f.get("id") or "—")
+        fid_md = f"[`{fid}`](#{fid.lower()})" if re.fullmatch(r"F-\d+", fid) else f"`{fid}`"
         rows.append(
-            f"| `{f.get('id')}` | {f.get('severity') or '—'} | {f.get('kind') or '—'} | "
-            f"{f.get('status') or '—'} | `{f.get('asset') or '—'}` | {f.get('title') or '—'} |"
+            f"| {fid_md} | {f.get('severity') or '—'} | {f.get('kind') or '—'} | "
+            f"{f.get('status') or '—'} | `{f.get('asset') or '—'}` | "
+            f"{str(f.get('title') or '—').replace('|', '/')} |"
         )
     return "\n".join(rows)
 
@@ -1598,6 +1813,19 @@ def _narrative(mode: str, story: list[dict], out_dir: Path) -> str:
     return "\n\n".join(parts)
 
 
+def _codigo_md(texto: str) -> str:
+    """Prueba como código. Con varias líneas, bloque cercado: en línea, un «# comentario»
+    del agente cortaba el párrafo y salía como título del informe. Una línea que ya trae
+    sus backticks es prosa del agente y va tal cual."""
+    if texto == "—":
+        return texto
+    if "\n" not in texto:
+        return texto if "`" in texto else f"`{texto}`"
+    largo = max((len(m) for m in re.findall(r"`+", texto)), default=0)
+    valla = "`" * max(3, largo + 1)
+    return f"\n\n{valla}\n{texto}\n{valla}"
+
+
 def _finding_audit(f: dict, out_dir: Path, cmds: list[dict] | None = None, downloads: list[dict] | None = None) -> str:
     cmds = cmds or []
     downloads = downloads or []
@@ -1609,20 +1837,34 @@ def _finding_audit(f: dict, out_dir: Path, cmds: list[dict] | None = None, downl
     repro = _finding_repro(f, out_dir, limit=4)
     tools = _tools_used(related or [{"argv": r.get("argv")} for r in repro], f)
     tools_md = ", ".join(f"**{name}** ({why})" for name, why in tools.items()) if tools else "las del `proof`"
+    from internal.report.pocs import limpiar_comando_repro, notas_reproducibilidad, render_evidencia_hallazgo
+
+    fid = str(f.get("id") or "")
     if repro:
         seen_fp: set[str] = set()
         key_cmds: list[str] = []
         for r in repro:
-            disp = _repro_cmd_display(r.get("argv") or "", limit=200)
+            disp = limpiar_comando_repro(_repro_cmd_display(r.get("argv") or "", limit=220), fid)
             if disp and disp not in seen_fp:
                 seen_fp.add(disp)
                 key_cmds.append(disp)
         cmds_md = "\n".join(f"- `{c}`" for c in key_cmds)
     elif related:
-        cmds_md = "\n".join(f"- `{_compact_argv(c.get('argv') or '')}`" for c in related)
+        seen_rel: set[str] = set()
+        rel_cmds: list[str] = []
+        for c in related:
+            disp = limpiar_comando_repro(_compact_argv(c.get("argv") or ""), fid)
+            if disp and disp not in seen_rel:
+                seen_rel.add(disp)
+                rel_cmds.append(disp)
+        cmds_md = "\n".join(f"- `{c}`" for c in rel_cmds) or "- _(sin comando distinto del proof)_"
     else:
         cmds_md = "- _(sin comando distinto del proof)_"
-    repro_md = _finding_repro_md(repro)
+    _used_cmds = [limpiar_comando_repro(r.get("argv") or "", fid) for r in repro] if repro else [limpiar_comando_repro(c.get("argv") or "", fid) for c in related]
+    _repro_notes = notas_reproducibilidad(_used_cmds, out_dir)
+    if _repro_notes:
+        cmds_md += "\n\n" + "\n".join(f"> {n}" for n in _repro_notes)
+    repro_md = _finding_repro_md(repro, fid=fid)
     poc_md = _poc_origin(f, out_dir, related, downloads)
     loot_md = _loot_line(f, out_dir)
     got = impact
@@ -1630,12 +1872,9 @@ def _finding_audit(f: dict, out_dir: Path, cmds: list[dict] | None = None, downl
         got = f"{impact} {loot_md}".strip() if impact else loot_md
     if not got:
         got = "—"
-    ev_rels = _pick_evidence(f)
-    ev_lines = []
-    for rel in ev_rels:
-        snippet = _evidence_snippet(out_dir, rel, limit=12)
-        ev_lines.append(f"**`{rel}`**\n\n```\n{snippet}\n```")
-    ev_block = "\n\n".join(ev_lines) if ev_lines else "_Sin archivos de evidencia._"
+    pocs_code_md, ev_outs_md = render_evidencia_hallazgo(out_dir, f)
+    poc_section = f"**Código de la PoC.**\n\n{pocs_code_md}\n\n" if pocs_code_md else ""
+    ev_block = ev_outs_md or ("_Incluido en el código de la PoC arriba._" if pocs_code_md else "_Sin archivos de evidencia._")
     kind = str(f.get("kind") or "").lower()
     is_flag = kind == "flag"
     scripts = _finding_scripts(f, out_dir)
@@ -1671,24 +1910,28 @@ def _finding_audit(f: dict, out_dir: Path, cmds: list[dict] | None = None, downl
                     "No hay comando de explotación en el `proof`."
                 )
         else:
-            proof_md = f"`{proof}`"
+            proof_md = _codigo_md(proof)
     else:
         what = "**Qué falló.**"
         explain_out = explain
-        proof_md = f"`{proof}`"
+        proof_md = _codigo_md(proof)
+    prereq = _field_text(f.get("prereq"))
+    prereq_line = f"**Prerrequisito.** {prereq}\n\n" if prereq else ""
     return (
         f"### {f.get('id')} — {f.get('title') or '(sin título)'}\n\n"
         f"| Severidad | Tipo | Estado | Activo |\n"
         f"|-----------|------|--------|--------|\n"
         f"| {f.get('severity')} | {f.get('kind')} | {f.get('status')} | `{f.get('asset') or '—'}` |\n\n"
+        f"{prereq_line}"
         f"{what} {explain_out}\n\n"
-        f"**Prueba.** {proof_md}\n\n"
-        f"**Comandos clave.**\n\n{cmds_md}\n\n"
+        f"**Prueba / resultado esperado.** {proof_md}\n\n"
+        f"**Comandos reales ejecutados.**\n\n{cmds_md}\n\n"
         f"{repro_md}"
         f"**Impacto.** {got}\n\n"
         f"**Herramientas.** {tools_md}\n\n"
         f"**PoC / artefactos.** {poc_md}\n\n"
         f"**Remediación.** {rem}\n\n"
+        f"{poc_section}"
         f"**Evidencia.**\n\n{ev_block}\n"
     )
 
@@ -1797,13 +2040,15 @@ def _repro_cmd_display(argv: str, limit: int = 360) -> str:
     return one
 
 
-def _finding_repro_md(entries: list[dict], *, budget: int = 2600) -> str:
+def _finding_repro_md(entries: list[dict], *, budget: int = 2600, fid: str = "") -> str:
     if not entries:
         return ""
+    from internal.report.pocs import bloque_cercado, limpiar_comando_repro
+
     blocks: list[str] = []
     used = 0
     for e in entries:
-        head = "$ " + _repro_cmd_display(e.get("argv") or "")
+        head = "$ " + limpiar_comando_repro(_repro_cmd_display(e.get("argv") or ""), fid)
         ex = e.get("exit")
         if ex not in (0, None, ""):
             head += f"   # exit {ex}"
@@ -1814,7 +2059,7 @@ def _finding_repro_md(entries: list[dict], *, budget: int = 2600) -> str:
         blocks.append(block)
         used += len(block) + 2
     joined = "\n\n".join(blocks)
-    return f"**Reproducción (consola).**\n\n```\n{joined}\n```\n\n"
+    return f"**Reproducción (salida real de consola).**\n\n{bloque_cercado(joined, 'bash')}\n\n"
 
 
 def _pick_evidence(f: dict) -> list[str]:
@@ -2050,20 +2295,41 @@ def _recommendations(proven: list, identities: list | None = None) -> str:
         for f in proven
         if str(f.get("kind") or "").lower() != "flag" and not _vector_descartado(f)
     ] or proven
-    seen: list[str] = []
+    actionable = sorted(
+        actionable,
+        key=lambda f: (_SEV_ORDER.get(str(f.get("severity") or "info").lower(), 9), str(f.get("id") or "")),
+    )
+    grouped: list[tuple[str, str, list[str]]] = []
+    by_text: dict[str, int] = {}
     for f in actionable:
         r = _remediation(f)
-        if r not in seen:
-            seen.append(r)
-    specific = [r for r in seen if _GENERIC_REMED not in r]
+        fid = str(f.get("id") or "").strip()
+        sev = str(f.get("severity") or "info").lower()
+        if r in by_text:
+            idx = by_text[r]
+            if fid and fid not in grouped[idx][2]:
+                grouped[idx][2].append(fid)
+        else:
+            by_text[r] = len(grouped)
+            grouped.append((sev, r, [fid] if fid else []))
+    specific = [g for g in grouped if _GENERIC_REMED not in g[1]]
     if specific:
-        seen = specific
+        grouped = specific
+
+    sev_es = {"critical": "Crítica", "high": "Alta", "medium": "Media", "low": "Baja", "info": "Endurecimiento"}
+    lines: list[str] = []
+    for i, (sev, text, fids) in enumerate(grouped, 1):
+        refs = " ".join(f"[`{x}`](#{x.lower()})" for x in fids if re.fullmatch(r"F-\d+", x))
+        tag = f"**[{sev_es.get(sev, sev.capitalize())}]**"
+        prefix = f"{tag} ({refs}) — " if refs else f"{tag} — "
+        lines.append(f"{i}. {prefix}{text}")
+
     got = [i for i in (identities or []) if isinstance(i, dict) and i.get("status") == "compromised"]
     extra: list[str] = []
-    if any(i.get("has_secret") for i in got):
+    if any(i.get("has_secret") or i.get("secret") for i in got):
         extra.append(
-            "Rotar todas las contraseñas obtenidas (y las reutilizadas entre git, aplicaciones y SSH) "
-            "y exigir MFA o secretos únicos por servicio."
+            "**[Alta]** — Rotar todas las credenciales, API keys y secretos expuestos (incluidas cuentas reutilizadas) "
+            "y exigir secretos únicos por servicio / MFA."
         )
     service = {"www-data", "apache", "nginx", "mysql", "postgres", "tomcat"}
     if any(
@@ -2075,16 +2341,16 @@ def _recommendations(proven: list, identities: list | None = None) -> str:
         for i in got
     ):
         extra.append(
-            "Invalidar la sesión de servicio (www-data u otra) y cerrar el vector de carga que dio RCE."
+            "**[Alta]** — Invalidar la sesión de servicio (`www-data` u otra) y cerrar el vector de carga que permitió RCE."
         )
     if any(i.get("via") == "ssh" and not i.get("has_secret") for i in got):
         extra.append(
-            "Revocar authorized_keys no autorizadas y rotar las claves que el auditor dejó en el host."
+            "**[Alta]** — Revisar y revocar claves en `authorized_keys` no autorizadas en las cuentas comprometidas."
         )
     for r in extra:
-        if r not in seen:
-            seen.append(r)
-    return "\n".join(f"{i}. {r}" for i, r in enumerate(seen, 1))
+        if not any(r in ln for ln in lines):
+            lines.append(f"{len(lines) + 1}. {r}")
+    return "\n".join(lines)
 
 
 _SKIP_EV = re.compile(
@@ -2105,8 +2371,6 @@ def _evidence_snippet(out_dir: Path, rel: str, limit: int = 12) -> str:
         text = path.read_text(encoding="utf-8", errors="replace")
     except OSError:
         return "(no se pudo leer)"
-    if re.search(r"BEGIN (?:OPENSSH|RSA|DSA|EC) PRIVATE KEY", text):
-        return "[clave privada omitida del informe; el fichero está en disco]"
     lines = [ln for ln in text.replace("\x00", "").splitlines() if ln.strip()]
     useful = [ln for ln in lines if not _SKIP_EV.search(ln)]
     if not useful:
@@ -2168,7 +2432,7 @@ def _is_noise_argv(argv: str) -> bool:
     if compact.startswith("((") or "edbdb=" in compact or "/tmp/edb" in compact:
         return True
     core = _core_argv(compact)
-    if core and any(re.search(rf"(^|[\s/`]){re.escape(name)}\b", core) for name in _TOOL_WHY):
+    if core and _TOOL_RE.search(core):
         return False
     if not core:
         return True
@@ -2226,6 +2490,10 @@ _TOOL_WHY = {
     "nfs-ls": "listar un export NFS",
     "pdftotext": "extraer texto de un PDF",
 }
+# Una sola regex: con una por herramienta, 180k líneas de .audit tardaban 20 s.
+_TOOL_RE = re.compile(
+    r"(^|[\s/`])(?:" + "|".join(re.escape(n) for n in sorted(_TOOL_WHY, key=len, reverse=True)) + r")\b"
+)
 
 
 def _load_commands(out_dir: Path, events: list[dict]) -> list[dict]:
@@ -3055,8 +3323,6 @@ def _limitations(mode: str, events: list[dict], out_dir: Path | None = None) -> 
     if mode != "full":
         out.append(f"El modo {mode} restringe lo que cuenta como éxito (sin explotación completa).")
     out.append("La superficie listada es lo observado en este run, no un inventario de toda la red.")
-    if out_dir is not None and (out_dir / "report.agent.md").is_file():
-        out.append("El modelo escribió report.agent.md; este informe estructurado se genera a partir de findings.")
     from internal.netscope import clasificar
 
     alarma, internet = clasificar(

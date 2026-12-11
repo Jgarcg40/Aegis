@@ -1,4 +1,4 @@
-import { $, ICON, ansiScreen, api, el, evtSource, state, toast } from "./lib.js";
+import { $, ICON, ansiScreen, api, copyBtn, el, evtSource, state, toast } from "./lib.js";
 import { catalogFresh, dropCatalog, loadCatalog, refreshHeader, render } from "./shell.js";
 import { loadingBox } from "./rundetail.js";
 import { closeModal, openModal } from "./modals.js";
@@ -11,11 +11,15 @@ export async function renderCuentas(view, gen) {
   const cx = (cat.harnesses && cat.harnesses.codex) || {};
   const clh = (cat.harnesses && cat.harnesses.claude) || {};
   const cu = (cat.harnesses && cat.harnesses.cursor) || {};
-  view.appendChild(el("div", { class: "page-head" }, el("div", {}, el("h1", {}, "Modelos"),
-    el("p", { class: "sub" }, "Suscripciones, API keys y endpoints. Si un harness está ausente, instálalo en el host y refresca: Lanzar solo lista los que hay."))));
-  view.appendChild(el("div", { class: "toolbar" },
-    el("button", { class: "btn ghost small icon", html: ICON.refresh + "<span>Refrescar catálogo</span>", onclick: async () => { dropCatalog(); await api.get("/api/models?refresh=1"); await loadCatalog(true); renderCuentas($("#view")); toast("Catálogo actualizado", "ok"); } }),
-    el("button", { class: "btn small icon", html: ICON.plus + "<span>Añadir cuenta</span>", onclick: () => openAddAccount(cat) }),
+  view.appendChild(el("div", { class: "page-head" },
+    el("div", {},
+      el("h1", {}, "Modelos"),
+      el("p", { class: "sub" }, "Suscripciones, API keys y endpoints. Si un harness está ausente, instálalo en el host y refresca: Lanzar solo lista los que hay."),
+    ),
+    el("div", { class: "toolbar" },
+      el("button", { type: "button", class: "btn small icon", html: ICON.plus + "<span>Añadir cuenta</span>", onclick: () => openAddAccount(cat) }),
+      el("button", { type: "button", class: "btn ghost small icon", html: ICON.refresh + "<span>Refrescar catálogo</span>", onclick: async () => { dropCatalog(); await api.get("/api/models?refresh=1"); await loadCatalog(true); renderCuentas($("#view")); toast("Catálogo actualizado", "ok"); } }),
+    ),
   ));
 
   const hs = el("div", { class: "acc-section" });
@@ -25,26 +29,26 @@ export async function renderCuentas(view, gen) {
   const cxAvail = !!(cx.available || cx.binary);
   const ocAvail = !!(cat.opencode || (cat.harnesses && cat.harnesses.opencode && (cat.harnesses.opencode.available || cat.harnesses.opencode.binary)));
   hgrid.appendChild(el("div", { class: "prov" },
-    el("div", { class: "p-head" }, el("span", { class: "p-name" }, "Codex CLI"), el("span", { class: "status-badge " + (cx.logged_in ? "subscription" : (cxAvail ? "logged_out" : "off")) }, cx.logged_in ? "suscripción ChatGPT" : (cxAvail ? "sin login" : "ausente"))),
+    el("div", { class: "p-head" }, el("span", { class: "p-name" }, "Codex CLI"), el("span", { class: "status-badge " + (cx.logged_in ? "subscription" : (cxAvail ? "logged_out" : "off")) }, cx.logged_in ? "suscripción" : (cxAvail ? "sin sesión" : "ausente"))),
     el("div", { class: "model-chips" }, ...(cx.models || []).slice(0, 10).map((m) => el("span", { class: "chip" }, m.id || m))),
-    el("div", { class: "mono-small" }, cx.logged_in ? `modo ${cx.auth_mode || "chatgpt"}` : (cxAvail ? "Sign in with ChatGPT. El run montará la sesión sola." : "No encuentro Codex. Luego: curl -fsSL https://chatgpt.com/codex/install.sh | sh  · Refresca el catálogo.")),
+    el("p", { class: "prov-note" }, cx.logged_in ? `ChatGPT · modo ${cx.auth_mode || "chatgpt"}` : (cxAvail ? "Inicia sesión con ChatGPT. El run montará la sesión sola." : "No encuentro Codex. Luego: curl -fsSL https://chatgpt.com/codex/install.sh | sh · Refresca el catálogo.")),
     harnessAuthButtons("codex", cx),
   ));
   hgrid.appendChild(el("div", { class: "prov" },
-    el("div", { class: "p-head" }, el("span", { class: "p-name" }, "Claude Code"), el("span", { class: "status-badge " + (clh.logged_in ? "subscription" : (clh.available ? "logged_out" : "off")) }, clh.logged_in ? "suscripción Claude.ai" : (clh.expired ? "caducado" : (clh.available ? "sin login" : "ausente")))),
+    el("div", { class: "p-head" }, el("span", { class: "p-name" }, "Claude Code"), el("span", { class: "status-badge " + (clh.logged_in ? "subscription" : (clh.available ? "logged_out" : "off")) }, clh.logged_in ? "suscripción" : (clh.expired ? "caducado" : (clh.available ? "sin sesión" : "ausente")))),
     chipsPlegados(clh.models || []),
-    el("div", { class: "mono-small" }, clh.logged_in ? `modo ${clh.auth_mode || "subscription"}` : (clh.expired ? "El refresh de esta máquina ya no vale. Pulsa Login y termina el navegador; un access de 8 h caducado no es esto." : (clh.available ? "Binario listo. Login de suscripción Claude.ai." : "No encuentro ~/.local/bin/claude. Luego: curl -fsSL https://claude.ai/install.sh | bash  · Refresca el catálogo."))),
+    el("p", { class: "prov-note" }, clh.logged_in ? `Claude.ai · modo ${clh.auth_mode || "subscription"}` : (clh.expired ? "El refresh de esta máquina ya no vale. Pulsa Iniciar sesión y termina en el navegador; un access de 8 h caducado no es esto." : (clh.available ? "Binario listo. Inicio de sesión con suscripción Claude.ai." : "No encuentro ~/.local/bin/claude. Luego: curl -fsSL https://claude.ai/install.sh | bash · Refresca el catálogo."))),
     harnessAuthButtons("claude", clh),
   ));
   hgrid.appendChild(el("div", { class: "prov" },
-    el("div", { class: "p-head" }, el("span", { class: "p-name" }, "Cursor Agent"), el("span", { class: "status-badge " + (cu.logged_in ? "subscription" : (cuAvail ? "logged_out" : "off")) }, cu.logged_in ? "suscripción" : (cuAvail ? "sin login" : "ausente"))),
+    el("div", { class: "p-head" }, el("span", { class: "p-name" }, "Cursor Agent"), el("span", { class: "status-badge " + (cu.logged_in ? "subscription" : (cuAvail ? "logged_out" : "off")) }, cu.logged_in ? "suscripción" : (cuAvail ? "sin sesión" : "ausente"))),
     chipsPlegados(cu.models || []),
-    el("div", { class: "mono-small" }, cu.logged_in ? `${(cu.models || []).length} modelos de la suscripción` : (cuAvail ? "Login de la cuenta Cursor. El run monta esa sesión." : "No encuentro agent. Luego: curl -fsS https://cursor.com/install | bash  · Refresca el catálogo.")),
+    el("p", { class: "prov-note" }, cu.logged_in ? `${(cu.models || []).length} modelos de la suscripción` : (cuAvail ? "Inicio de sesión con tu cuenta Cursor. El run monta esa sesión." : "No encuentro agent. Luego: curl -fsS https://cursor.com/install | bash · Refresca el catálogo.")),
     harnessAuthButtons("cursor", cu),
   ));
   hgrid.appendChild(el("div", { class: "prov" },
     el("div", { class: "p-head" }, el("span", { class: "p-name" }, "OpenCode"), el("span", { class: "status-badge " + (ocAvail ? "on" : "off") }, ocAvail ? "instalado" : "ausente")),
-    el("div", { class: "mono-small" }, ocAvail ? "Enrutador de modelos. No se loguea aquí: el login va en cada proveedor de abajo (son cuentas de OpenCode)." : "No encuentro OpenCode. Luego: curl -fsSL https://opencode.ai/install | bash  · Refresca el catálogo."),
+    el("p", { class: "prov-note" }, ocAvail ? "Enrutador de modelos. No se inicia sesión aquí: la sesión va en cada proveedor de abajo (son cuentas de OpenCode)." : "No encuentro OpenCode. Luego: curl -fsSL https://opencode.ai/install | bash · Refresca el catálogo."),
   ));
   hs.appendChild(hgrid);
   view.appendChild(hs);
@@ -62,43 +66,40 @@ export async function renderCuentas(view, gen) {
   }
   for (const g of shown) {
     const access = g.access || "none";
-    const label = { subscription: "suscripción", api: "API key", gateway: "gateway libre", logged_out: "sin login", none: "—" }[access] || access;
+    const label = { subscription: "suscripción", api: "API key", gateway: "gateway libre", logged_out: "sin sesión", none: "—" }[access] || access;
     const card = el("div", { class: "prov" },
       el("div", { class: "p-head" }, el("span", { class: "p-name" }, `${g.label} (OpenCode)`), el("span", { class: "status-badge " + access }, label)));
-    const chips = el("div", { class: "model-chips" });
-    for (const m of g.models.slice(0, 12)) chips.appendChild(el("span", { class: "chip" }, m));
-    if (g.models.length > 12) chips.appendChild(el("span", { class: "chip" }, `+${g.models.length - 12}`));
-    card.appendChild(chips);
-    const actions = el("div", { class: "prov-actions" });
+    card.appendChild(chipsPlegados(g.models || [], true));
     if (g.requires_login) {
+      const actions = el("div", { class: "prov-actions" });
       const logged = access === "subscription" || access === "api";
-      actions.appendChild(el("button", { class: "btn ghost small", onclick: () => openLogin(g.provider, g.login_method) }, logged ? "Re-login" : "Login"));
-      if (logged) actions.appendChild(el("button", { class: "btn danger small", onclick: async () => { await api.post("/api/auth/logout", { provider: g.provider }); dropCatalog(); await api.get("/api/models?refresh=1"); await loadCatalog(true); renderCuentas($("#view")); refreshHeader({ refreshDoctor: true }); } }, "Logout"));
+      actions.appendChild(el("button", { type: "button", class: logged ? "btn ghost small" : "btn small", onclick: () => openLogin(g.provider, g.login_method) }, logged ? "Reconectar" : "Iniciar sesión"));
+      if (logged) actions.appendChild(el("button", { type: "button", class: "btn quiet danger small", onclick: async () => { await api.post("/api/auth/logout", { provider: g.provider }); dropCatalog(); await api.get("/api/models?refresh=1"); await loadCatalog(true); renderCuentas($("#view")); refreshHeader({ refreshDoctor: true }); } }, "Cerrar sesión"));
+      card.appendChild(actions);
     } else {
-      actions.appendChild(el("span", { class: "mono-small" }, "No requiere login."));
+      card.appendChild(el("p", { class: "prov-note" }, "No requiere iniciar sesión."));
     }
-    card.appendChild(actions);
     grid.appendChild(card);
   }
   ps.appendChild(grid);
   view.appendChild(ps);
 
   const ls = el("div", { class: "acc-section" });
-  ls.appendChild(el("div", { class: "section-title" }, el("h2", {}, "Locales (OpenCode · Ollama / vLLM)")));
+  ls.appendChild(el("div", { class: "section-title" }, el("h2", {}, "Modelos locales (Ollama / vLLM)")));
   const lgrid = el("div", { class: "providers" });
   for (const lp of cat.local || []) {
     const isOllama = lp.provider === "ollama";
     const input = el("input", { type: "text", value: lp.endpoint || "", placeholder: isOllama ? "127.0.0.1:11434" : "127.0.0.1:8000" });
     const chips = el("div", { class: "model-chips" }, ...(lp.models || []).map((m) => el("span", { class: "chip" }, m)));
     const empty = !(lp.models || []).length
-      ? el("div", { class: "mono-small" }, isOllama
+      ? el("p", { class: "prov-note" }, isOllama
         ? "Escribe IP:puerto y guarda; se probará la conexión (Ollama en 11434)."
         : "Escribe la URL y guarda; se probará la conexión.")
       : null;
     const card = el("div", { class: "prov" },
       el("div", { class: "p-head" }, el("span", { class: "p-name" }, `${lp.label} (OpenCode)`), el("span", { class: "status-badge " + (lp.reachable ? "on" : "off") }, lp.reachable ? "alcanzable" : "sin conexión")),
       el("div", { class: "endpoint-row" }, input,
-        el("button", { class: "btn small", onclick: async () => { try { await api.post("/api/local", { provider: lp.provider, endpoint: input.value.trim() }); toast("Endpoint guardado", "ok"); dropCatalog(); await api.get("/api/models?refresh=1"); await loadCatalog(true); renderCuentas($("#view")); } catch (e) { toast(e.message, "err"); } } }, "Guardar")),
+        el("button", { type: "button", class: "btn small", onclick: async () => { try { await api.post("/api/local", { provider: lp.provider, endpoint: input.value.trim() }); toast("Endpoint guardado", "ok"); dropCatalog(); await api.get("/api/models?refresh=1"); await loadCatalog(true); renderCuentas($("#view")); } catch (e) { toast(e.message, "err"); } } }, "Guardar")),
       chips, empty,
     );
     lgrid.appendChild(card);
@@ -133,14 +134,14 @@ export function openAddAccount(cat) {
   const localProv = el("select", {}, el("option", { value: "ollama" }, "Ollama"), el("option", { value: "vllm" }, "vLLM"));
   const localUrl = el("input", { type: "text", placeholder: "127.0.0.1:11434" });
   const body = el("div", { class: "form" },
-    el("div", { class: "field" }, el("label", {}, "1 · Login de proveedor (consola de OpenCode)"),
+    el("div", { class: "field" }, el("label", {}, "1 · Iniciar sesión en un proveedor (consola de OpenCode)"),
       el("span", { class: "hint" }, "Igual que /connect: la consola lista todos los proveedores. Unos piden OAuth (abrir URL), otros solo API key. No pegues la clave aquí; el flujo la pide si toca."),
-      el("button", { class: "btn", onclick: () => { closeModal(); openLogin("", "web", { onBack: () => openAddAccount(cat) }); } }, "Abrir lista completa de OpenCode (/connect)"),
-      el("div", { class: "endpoint-row", style: "margin-top:10px" }, provSel, el("button", { class: "btn ghost small", onclick: () => { const p = provSel.value; closeModal(); openLogin(p, "web", { onBack: () => openAddAccount(cat) }); } }, "Ir directo a este"))),
-    el("hr", { style: "border:0;border-top:1px solid var(--line);width:100%" }),
-    el("div", { class: "field" }, el("label", {}, "2 · Local (Ollama / vLLM)"),
+      el("button", { type: "button", class: "btn", onclick: () => { closeModal(); openLogin("", "web", { onBack: () => openAddAccount(cat) }); } }, "Abrir lista completa de OpenCode (/connect)"),
+      el("div", { class: "endpoint-row" }, provSel, el("button", { type: "button", class: "btn ghost small", onclick: () => { const p = provSel.value; closeModal(); openLogin(p, "web", { onBack: () => openAddAccount(cat) }); } }, "Ir directo a este"))),
+    el("hr", { class: "form-divider" }),
+    el("div", { class: "field" }, el("label", {}, "2 · Modelos locales (Ollama / vLLM)"),
       el("span", { class: "hint" }, "Ollama: IP:puerto. vLLM: URL /v1."),
-      el("div", { class: "endpoint-row" }, localProv, localUrl, el("button", { class: "btn small", onclick: async () => { const p = localProv.value, u = localUrl.value.trim(); if (!u) return; try { await api.post("/api/local", { provider: p, endpoint: u }); toast("Endpoint guardado", "ok"); closeModal(); dropCatalog(); await api.get("/api/models?refresh=1"); await loadCatalog(true); renderCuentas($("#view")); } catch (e) { toast(e.message, "err"); } } }, "Guardar"))),
+      el("div", { class: "endpoint-row" }, localProv, localUrl, el("button", { type: "button", class: "btn small", onclick: async () => { const p = localProv.value, u = localUrl.value.trim(); if (!u) return; try { await api.post("/api/local", { provider: p, endpoint: u }); toast("Endpoint guardado", "ok"); closeModal(); dropCatalog(); await api.get("/api/models?refresh=1"); await loadCatalog(true); renderCuentas($("#view")); } catch (e) { toast(e.message, "err"); } } }, "Guardar"))),
   );
   openModal("Añadir cuenta / modelo", body);
 }
@@ -148,9 +149,9 @@ export function openAddAccount(cat) {
 export function harnessAuthButtons(id, st) {
   const actions = el("div", { class: "prov-actions" });
   if (!st || (!st.available && !st.binary && !st.logged_in)) return actions;
-  actions.appendChild(el("button", { class: "btn " + (st.logged_in ? "ghost" : "") + " small", onclick: () => openLogin(id) }, st.logged_in ? "Re-login" : "Login"));
+  actions.appendChild(el("button", { type: "button", class: st.logged_in ? "btn ghost small" : "btn small", onclick: () => openLogin(id) }, st.logged_in ? "Reconectar" : "Iniciar sesión"));
   if (st.logged_in) {
-    actions.appendChild(el("button", { class: "btn danger small", onclick: () => harnessLogout(id) }, "Logout"));
+    actions.appendChild(el("button", { type: "button", class: "btn quiet danger small", onclick: () => harnessLogout(id) }, "Cerrar sesión"));
   }
   return actions;
 }
@@ -226,7 +227,7 @@ export async function openLogin(provider, method, opts) {
     for (const u of list) {
       urlBar.appendChild(el("div", { class: "login-url" },
         el("a", { href: u, target: "_blank", rel: "noopener", title: u }, u),
-        el("button", { class: "btn ghost small", onclick: async () => { try { await navigator.clipboard.writeText(u); toast("URL copiada", "ok"); } catch { toast("Selecciona la URL en el recuadro y Ctrl+C", "err"); } } }, "Copiar"),
+        copyBtn(u, { label: "Copiar", ok: "URL copiada" }),
         el("a", { class: "btn small", href: u, target: "_blank", rel: "noopener" }, "Abrir"),
       ));
     }
@@ -254,7 +255,7 @@ export async function openLogin(provider, method, opts) {
     term.scrollTop = term.scrollHeight;
     paintUrls();
   };
-  const arrows = el("div", { style: "display:flex;gap:6px;margin-top:8px" },
+  const arrows = el("div", { class: "term-keys" },
     el("button", { class: "btn ghost small", type: "button", onclick: () => sendKeys("\x1b[B") }, "↓"),
     el("button", { class: "btn ghost small", type: "button", onclick: () => sendKeys("\x1b[A") }, "↑"),
     el("button", { class: "btn ghost small", type: "button", onclick: () => sendKeys(ENTER) }, "Enter"),
@@ -266,11 +267,21 @@ export async function openLogin(provider, method, opts) {
   const backRow = opts.onBack
     ? el("div", { class: "login-nav" }, el("button", { class: "btn ghost small", type: "button", onclick: () => { teardown(); opts.onBack(); } }, "\u2039 Volver a proveedores"))
     : null;
-  const body = el("div", {}, backRow, el("p", { class: "mono-small", style: "margin-top:0" }, hint), term, urlBar, arrows,
+  const body = el("div", {}, backRow, el("p", { class: "hint" }, hint), term, urlBar, arrows,
     el("div", { class: "term-input" }, input, el("button", { class: "btn small", type: "button", onclick: () => sendPaste() }, "Enviar")));
-  openModal(provider ? `Login · ${provider}` : "Login · OpenCode /connect", body, teardown);
-  try { const r = await api.post("/api/auth/login", { provider: provider || "", method: method || "" }); sid = r.sid; }
-  catch (e) { term.textContent = "Error: " + e.message; stopKeys(); return; }
+  openModal(provider ? `Iniciar sesión · ${provider}` : "Iniciar sesión · OpenCode /connect", body, teardown);
+  try {
+    const r = await api.post("/api/auth/login", { provider: provider || "", method: method || "" });
+    if (torn) {
+      if (r && r.sid) api.del(`/api/auth/login/${r.sid}`).catch(() => {});
+      return;
+    }
+    sid = r.sid;
+  } catch (e) {
+    if (!torn) term.textContent = "Error: " + e.message;
+    stopKeys();
+    return;
+  }
   term.focus();
   es = evtSource(`/api/auth/login/${sid}/stream`);
   es.addEventListener("out", (e) => {
@@ -289,19 +300,20 @@ export async function openLogin(provider, method, opts) {
 // Con muchos modelos (Cursor pasa de 280) se enseñan los primeros y un botón para ver el resto:
 // así una tarjeta no estira a las de al lado
 const CHIPS_VISIBLES = 12;
-function chipsPlegados(models) {
-  const chip = (m) => el("span", { class: "chip", title: m.id || "" }, m.label || m.id || m);
+function chipsPlegados(models, compactLabel = false) {
+  const chip = (m) => el("span", { class: "chip", title: (m && m.id) || "" }, (m && (m.label || m.id)) || m);
   const box = el("div", { class: "model-chips" }, ...models.slice(0, CHIPS_VISIBLES).map(chip));
   if (models.length <= CHIPS_VISIBLES) return box;
   const resto = models.length - CHIPS_VISIBLES;
-  const btn = el("button", { type: "button", class: "chip chip-mas", "aria-expanded": "false" }, `Ver los ${models.length}`);
+  const closedText = compactLabel ? `+${resto}` : `Ver los ${models.length}`;
+  const btn = el("button", { type: "button", class: "chip chip-mas", "aria-expanded": "false" }, closedText);
   btn.addEventListener("click", () => {
     const abrir = btn.getAttribute("aria-expanded") !== "true";
     btn.remove();
     box.replaceChildren(...(abrir ? models : models.slice(0, CHIPS_VISIBLES)).map(chip), btn);
     box.classList.toggle("scroll", abrir);
     btn.setAttribute("aria-expanded", abrir ? "true" : "false");
-    btn.textContent = abrir ? "Ver menos" : `Ver los ${models.length}`;
+    btn.textContent = abrir ? "Ver menos" : closedText;
   });
   box.appendChild(btn);
   box.title = `${resto} más`;

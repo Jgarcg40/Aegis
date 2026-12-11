@@ -20,7 +20,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
-from internal.escritura import escribir, escribir_atomico
+from internal.escritura import escribir, escribir_atomico, leer_estado
 from internal.flagspec import clean_flags
 
 FIRST_REVIEW_S = 20 * 60
@@ -259,6 +259,12 @@ def progress_counts(out_dir: Path) -> dict[str, int]:
             n_loot = 0
     ingest = state.get("_ingest") if isinstance(state.get("_ingest"), dict) else {}
     phase = str(state.get("phase") or "")
+    # cmd_log tiene tope; commands_total no.
+    cmds = int(state.get("commands_total") or 0) or _n("cmd_log")
+    audit = int(ingest.get("audit") or 0)
+    if ingest.get("cmds_src") == "console":
+        # Sin audit fiable, la consola es la prueba de que el comando se ejecutó.
+        audit = max(audit, cmds)
     return {
         "flags": _n("flags"),
         "findings": n_find,
@@ -269,8 +275,8 @@ def progress_counts(out_dir: Path) -> dict[str, int]:
         "loot": n_loot,
         "tried": _n("tried"),
         "phase": {"recon": 1, "foothold": 2, "exploit": 3, "post": 4}.get(phase, 0),
-        "cmds": _n("cmd_log"),
-        "audit": int(ingest.get("audit") or 0),
+        "cmds": cmds,
+        "audit": audit,
         "tokens": _tokens_total(out_dir),
     }
 
@@ -409,8 +415,7 @@ def pack_findings(out_dir: Path) -> list[dict[str, Any]]:
 
 def pack_state(out_dir: Path) -> dict[str, Any]:
     st = _read_json(out_dir / "engagement.json")
-    state_md = ""
-    state_md = _texto_seguro(out_dir / "STATE.md", 8000)
+    state_md = leer_estado(out_dir, 6000)
     return {
         "phase": st.get("phase"),
         "layer": st.get("layer"),
@@ -488,8 +493,10 @@ def _cmds_from_obj(obj: dict[str, Any]) -> list[str]:
         cmd = str(args.get("command") or "").strip()
         if cmd:
             out.append(_clip_cmd(cmd))
-    if obj.get("type") in {"item.completed", "item.started", "command"}:
-        cmd = obj.get("command") or (obj.get("item") or {}).get("command") if isinstance(obj.get("item"), dict) else ""
+    # Codex: item.started repite el comando de item.completed.
+    if obj.get("type") in {"item.completed", "command"}:
+        item = obj.get("item") if isinstance(obj.get("item"), dict) else {}
+        cmd = obj.get("command") or item.get("command") or ""
         if cmd:
             out.append(_clip_cmd(str(cmd)))
     return out

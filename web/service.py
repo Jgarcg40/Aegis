@@ -1507,24 +1507,26 @@ class RunManager:
         return res
 
     def _mission_signature(self, root: Path) -> tuple:
-        sig = self._file_sig(root, ("engagement.json", "events.jsonl", "ctf.json", "brief.json", "meta.json"))
-        sig.append(("findings", self._findings_signature(root)))
-        return tuple(sig)
+        core = self._file_sig(root, ("engagement.json", "ctf.json", "brief.json", "meta.json"))
+        core.append(("findings", self._findings_signature(root)))
+        ev = tuple(self._file_sig(root, ("events.jsonl",)))
+        return (tuple(core), ev)
 
     def _mission_view(self, root: Path, *, ctf: bool) -> dict:
         """mission_view lee findings varias veces; en un run vivo eso tumba la UI."""
         key = f"{root}|{int(ctf)}"
         sig = self._mission_signature(root)
+        core_sig = sig[0]
         now = time.monotonic()
         with self._stats_lock:
             hit = self._mission_cache.get(key)
-            if hit and hit[0] == sig:
+            if hit and (hit[0] == sig or (hit[0][0] == core_sig and (now - hit[2]) < 4.0)):
                 return hit[1]
         with self._mission_lock:
             now = time.monotonic()
             with self._stats_lock:
                 hit = self._mission_cache.get(key)
-                if hit and hit[0] == sig:
+                if hit and (hit[0] == sig or (hit[0][0] == core_sig and (now - hit[2]) < 4.0)):
                     return hit[1]
             from internal.mission import mission_view
 
@@ -1544,16 +1546,21 @@ class RunManager:
     def _read_stats(self, root: Path, *, light: bool = False) -> dict:
         key = f"{root}|{light}"
         sig = self._stats_signature(root, light=light)
+        core_sig = self._stats_signature(root, light=True) if not light else sig
+        now = time.monotonic()
         with self._stats_lock:
             hit = self._stats_cache.get(key)
-            if hit and hit[0] == sig:
+            if hit and (
+                hit[0] == sig
+                or (not light and len(hit) >= 4 and hit[2] == core_sig and (now - hit[3]) < 3.0)
+            ):
                 stats = dict(hit[1])
             else:
                 stats = None
         if stats is None:
             stats = self._compute_stats(root, light=light)
             with self._stats_lock:
-                self._stats_cache[key] = (sig, dict(stats))
+                self._stats_cache[key] = (sig, dict(stats), core_sig, time.monotonic())
                 if len(self._stats_cache) > 512:  # cota dura por si hay muchísimos runs
                     self._stats_cache.pop(next(iter(self._stats_cache)))
             stats = dict(stats)
@@ -2049,39 +2056,87 @@ class RunManager:
             return "\n".join(parts), is_err
         return "", is_err
 
+    @staticmethod
+    def _parse_console_tool_lines(fh, events: list[dict], start: int = 0) -> tuple[int, list[dict]]:
+        """Devuelve el offset tras la última línea completa y los eventos de la línea final
+        sin salto, que puede estar a medio escribir: esos no entran en la caché."""
+        pos = start
+        pending: list[dict] = []
+        for raw_b in fh:
+            completa = raw_b.endswith(b"\n")
+            if completa:
+                pos += len(raw_b)
+            dest = events if completa else pending
+            raw = raw_b.decode("utf-8", errors="replace")
+            # _iter_console_tools solo consume eventos de tool/command_execution; saltar deltas
+            # de thinking/texto evita cientos de miles de json.loads y cientos de MB en RAM.
+            if '"tool' not in raw and '"command_execution"' not in raw:
+                continue
+            i = raw.find("{")
+            if i < 0:
+                continue
+            try:
+                ev = json.loads(raw[i:])
+            except json.JSONDecodeError:
+                continue
+            if isinstance(ev, dict):
+                dest.append(ev)
+        return pos, pending
+
     def _iter_console_events(self, root: Path, *, tail_bytes: int | None = None) -> list[dict]:
         path = root / "console.log"
-        if not path.is_file():
-            return []
         try:
             st = path.stat()
-            key = (str(path), st.st_mtime_ns, st.st_size, tail_bytes)
-            hit = getattr(self, "_console_events_cache", None)
-            if hit and hit[0] == key:
-                return hit[1]
-            if tail_bytes and st.st_size > tail_bytes:
-                with path.open("rb") as fh:
-                    fh.seek(-int(tail_bytes), 2)
-                    blob = fh.read().decode("utf-8", errors="replace")
-                blob = blob.split("\n", 1)[-1]
-                lines = blob.splitlines()
-            else:
-                lines = path.read_text(encoding="utf-8", errors="replace").splitlines()
-            events: list[dict] = []
-            for raw in lines:
-                i = raw.find("{")
-                if i < 0:
-                    continue
-                try:
-                    ev = json.loads(raw[i:])
-                except json.JSONDecodeError:
-                    continue
-                if isinstance(ev, dict):
-                    events.append(ev)
-            self._console_events_cache = (key, events)
-            return events
         except OSError:
             return []
+        size = st.st_size
+        ino = st.st_ino
+        if tail_bytes and size > tail_bytes:
+            key = (str(path), st.st_mtime_ns, size, tail_bytes)
+            with self._stats_lock:
+                hit = getattr(self, "_console_events_tail_cache", None)
+                if hit and hit[0] == key:
+                    return list(hit[1])
+            events: list[dict] = []
+            try:
+                with path.open("rb") as fh:
+                    fh.seek(-int(tail_bytes), 2)
+                    fh.readline()
+                    _, pending = self._parse_console_tool_lines(fh, events)
+                    events.extend(pending)
+            except OSError:
+                return []
+            with self._stats_lock:
+                self._console_events_tail_cache = (key, events)
+            return list(events)
+
+        ckey = str(path)
+        with self._stats_lock:
+            inc_cache = getattr(self, "_console_events_inc", None)
+            if not isinstance(inc_cache, dict):
+                inc_cache = {}
+                self._console_events_inc = inc_cache
+            hit = inc_cache.get(ckey)
+            if hit and hit[0] == ino and hit[1] == size:
+                return list(hit[2])
+            if hit and hit[0] == ino and hit[1] < size:
+                start_off = hit[1]
+                events = list(hit[2])
+            else:
+                start_off = 0
+                events = []
+        try:
+            with path.open("rb") as fh:
+                if start_off:
+                    fh.seek(start_off)
+                end_off, pending = self._parse_console_tool_lines(fh, events, start_off)
+        except OSError:
+            return []
+        with self._stats_lock:
+            inc_cache[ckey] = (ino, end_off, events)
+            while len(inc_cache) > 32:
+                inc_cache.pop(next(iter(inc_cache)))
+        return list(events) + pending
 
     def _iter_console_tools(self, root: Path, *, tail_bytes: int | None = None):
         events = self._iter_console_events(root, tail_bytes=tail_bytes)

@@ -434,11 +434,17 @@ export async function renderOperar(view, gen) {
       view.innerHTML = "";
       view.appendChild(loadingBox("cargando run\u2026"));
     }
-    const detail = detalle || await api.get(`/api/runs/${rid}`).catch(() => target);
+    let detailOk = Boolean(detalle);
+    const detail = detalle || await api.get(`/api/runs/${rid}`).then((d) => { detailOk = true; return d; }).catch(() => target);
     if (gen && state.renderGen !== gen) return;
     state.operarFace = state.viewRun ? "run:" + target.run_id : "live:" + target.run_id;
     view.innerHTML = "";
     renderRunDetail(view, detail);
+    if (!detailOk && detail && detail.live) {
+      setTimeout(() => {
+        if (state.view === "operar" && (!state.viewRun || state.viewRun === rid)) renderOperar(view);
+      }, 3000);
+    }
     return;
   }
   state.operarFace = operarFace();

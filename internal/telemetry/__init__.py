@@ -200,7 +200,16 @@ def usage_from_console(root: Path) -> dict[str, Any]:
         result_in = result_out = result_cache = 0
         have_result = False
         cx_in = cx_out = cx_cache = 0
-        for raw in path.read_text(encoding="utf-8", errors="replace").splitlines():
+        with path.open("r", encoding="utf-8", errors="replace") as fh:
+          for raw in fh:
+            if (
+                '"usage"' not in raw
+                and '"tokens"' not in raw
+                and '"total_cost_usd"' not in raw
+                and '"turn.completed"' not in raw
+                and '"turn.failed"' not in raw
+            ):
+                continue
             i = raw.find("{")
             if i < 0:
                 continue

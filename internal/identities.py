@@ -1019,7 +1019,7 @@ def _event_tool_texts(rec: dict[str, Any]) -> list[str]:
 def _console_keep_line(line: str) -> bool:
     if "-Username-" in line or "Last PW Set" in line or "sAMAccountName" in line:
         return True
-    if "SidTypeUser" in line or "lookupsids" in line.lower():
+    if "SidTypeUser" in line or (("ookup" in line or "OOKUP" in line) and "lookupsids" in line.lower()):
         return True
     if "S-1-5-21-" in line and "(1)" in line:
         return True
@@ -1050,30 +1050,47 @@ def _console_keep_text(text: str) -> bool:
     return False
 
 
+_CONSOLE_ENUM_CACHE: dict[tuple, str] = {}
+
+
 def _console_enum_blob(root: Path) -> str:
     """Salida de nxc --users / LDAP / dump SQL de users en console.log."""
     path = root / "console.log"
-    if not path.is_file():
-        return ""
-    chunks: list[str] = []
     try:
-        for line in path.read_text(encoding="utf-8", errors="replace").splitlines():
-            if not _console_keep_line(line):
-                continue
-            try:
-                rec = json.loads(line)
-            except json.JSONDecodeError:
-                continue
-            if not isinstance(rec, dict):
-                continue
-            for text in _event_tool_texts(rec):
-                if _console_keep_text(text):
-                    chunks.append(text[:20_000])
-            if sum(len(c) for c in chunks) > 80_000:
-                break
+        st = path.stat()
     except OSError:
         return ""
-    return "\n".join(chunks)
+    key = (str(path), st.st_ino, st.st_size, st.st_mtime_ns)
+    hit = _CONSOLE_ENUM_CACHE.get(key)
+    if hit is not None:
+        return hit
+    chunks: list[str] = []
+    total_len = 0
+    try:
+        with path.open("r", encoding="utf-8", errors="replace") as fh:
+            for line in fh:
+                if not _console_keep_line(line):
+                    continue
+                try:
+                    rec = json.loads(line)
+                except json.JSONDecodeError:
+                    continue
+                if not isinstance(rec, dict):
+                    continue
+                for text in _event_tool_texts(rec):
+                    if _console_keep_text(text):
+                        clipped = text[:20_000]
+                        chunks.append(clipped)
+                        total_len += len(clipped)
+                if total_len > 80_000:
+                    break
+    except OSError:
+        return ""
+    res = "\n".join(chunks)
+    while len(_CONSOLE_ENUM_CACHE) >= 32:
+        _CONSOLE_ENUM_CACHE.pop(next(iter(_CONSOLE_ENUM_CACHE)))
+    _CONSOLE_ENUM_CACHE[key] = res
+    return res
 
 
 def _loot_plus_blob(root: Path) -> str:
@@ -1112,16 +1129,20 @@ def _nxc_solo_fallos(root: Path, users: set[str]) -> set[str]:
         key = (str(path), st.st_size, st.st_mtime_ns, frozenset(users))
         if key in _NXC_FALLOS_CACHE:
             return _NXC_FALLOS_CACHE[key]
-        text = path.read_text(encoding="utf-8", errors="replace")
+        fallo: set[str] = set()
+        exito: set[str] = set()
+        with path.open("r", encoding="utf-8", errors="replace") as fh:
+            for line in fh:
+                if "[-]" not in line and "[+]" not in line:
+                    continue
+                if "\\\\" in line:
+                    line = line.replace("\\\\", "\\")
+                for m in _NXC_RESULTADO.finditer(line):
+                    user = m.group(2).lower()
+                    if user in users:
+                        (exito if m.group(1) == "+" else fallo).add(user)
     except OSError:
         return set()
-    text = text.replace("\\\\", "\\")
-    fallo: set[str] = set()
-    exito: set[str] = set()
-    for m in _NXC_RESULTADO.finditer(text):
-        user = m.group(2).lower()
-        if user in users:
-            (exito if m.group(1) == "+" else fallo).add(user)
     while len(_NXC_FALLOS_CACHE) >= 8:
         _NXC_FALLOS_CACHE.pop(next(iter(_NXC_FALLOS_CACHE)))
     _NXC_FALLOS_CACHE[key] = fallo - exito

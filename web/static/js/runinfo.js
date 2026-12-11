@@ -163,6 +163,10 @@ export function runElapsed(r) {
   if (!r) return 0;
   if (r.stats && r.stats.elapsed != null && r.stats.elapsed !== "") return Number(r.stats.elapsed) || 0;
   if (r._stats && r._stats.elapsed != null && r._stats.elapsed !== "") return Number(r._stats.elapsed) || 0;
+  if (r.started_at && (r.live || r.status === "running")) {
+    const startMs = Date.parse(r.started_at);
+    if (Number.isFinite(startMs)) return Math.max(0, Math.floor((Date.now() - startMs) / 1000));
+  }
   return 0;
 }
 

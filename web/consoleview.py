@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import json
 import re
+import threading
 from collections import deque
 from pathlib import Path
 from typing import Any
@@ -357,6 +358,8 @@ def compact_line(raw: str) -> list[dict[str, str]]:
         return [{"cls": "c-guard", "text": _CYBER_SHORT, "ts": line_ts}]
     i, j = t.find("{"), t.rfind("}")
     if i >= 0 and j > i:
+        if ('"type":"thinking"' in t or '"type": "thinking"' in t) and '"tool_call"' not in t:
+            return []
         try:
             obj = json.loads(t[i : j + 1])
         except json.JSONDecodeError:
@@ -375,30 +378,80 @@ def compact_line(raw: str) -> list[dict[str, str]]:
     )
 
 
+_COMPACT_LOCK = threading.Lock()
+# key -> (ino, offset, max_rows, cur_model, deque_of_rows)
+_COMPACT_CACHE: dict[str, tuple[int, int, int, str, deque]] = {}
+_TAIL_SEEK_BYTES = 6 * 1024 * 1024  # en logs gigantes (50 MB+), basta la cola de 6 MB para llenar MAX_ROWS
+
+
+def _feed_compact_line(raw_b: bytes, rows: deque, cur_model: str) -> str:
+    line = raw_b.decode("utf-8", errors="replace")
+    for row in compact_line(line):
+        hinted = row.get("model") or _model_from_aegis_text(row.get("text") or "")
+        if hinted:
+            cur_model = hinted
+        if row.get("cls") == "c-agent" and cur_model and not row.get("model"):
+            row["model"] = cur_model
+        prev = rows[-1] if rows else None
+        if prev and prev.get("text") == _CYBER_SHORT and row.get("text") == _CYBER_SHORT:
+            continue
+        rows.append(row)
+    return cur_model
+
+
+def _feed_compact_rows(fh, rows: deque, cur_model: str, start: int) -> tuple[str, int, bytes]:
+    """Devuelve el modelo actual, el offset tras la última línea completa y la línea final sin
+    salto (puede estar a medio escribir: no entra en la caché)."""
+    pos = start
+    for raw_b in fh:
+        if not raw_b.endswith(b"\n"):
+            return cur_model, pos, raw_b
+        pos += len(raw_b)
+        cur_model = _feed_compact_line(raw_b, rows, cur_model)
+    return cur_model, pos, b""
+
+
 def compact_console(path: Path, *, max_rows: int = MAX_ROWS) -> tuple[bytes, int]:
     """Texto JSONL corto para la UI + tamaño real de console.log (para el SSE)."""
-    if not path.is_file():
-        return b"", 0
     try:
-        size = path.stat().st_size
+        st = path.stat()
     except OSError:
         return b"", 0
-    rows: deque[dict[str, str]] = deque(maxlen=max_rows)
-    cur_model = ""
+    size = st.st_size
+    ino = st.st_ino
+    key = str(path)
+    with _COMPACT_LOCK:
+        hit = _COMPACT_CACHE.get(key)
+        if hit and hit[0] == ino and hit[2] == max_rows and hit[1] == size:
+            rows_snap = list(hit[4])
+            blob = "".join(json.dumps(r, ensure_ascii=False) + "\n" for r in rows_snap)
+            return blob.encode("utf-8"), size
+        if hit and hit[0] == ino and hit[2] == max_rows and hit[1] < size:
+            start_off = hit[1]
+            cur_model = hit[3]
+            rows = deque(hit[4], maxlen=max_rows)
+            skip_partial = False
+        else:
+            start_off = max(0, size - _TAIL_SEEK_BYTES) if size > _TAIL_SEEK_BYTES else 0
+            cur_model = ""
+            rows = deque(maxlen=max_rows)
+            skip_partial = start_off > 0
     try:
-        with path.open("r", encoding="utf-8", errors="replace") as fh:
-            for line in fh:
-                for row in compact_line(line):
-                    hinted = row.get("model") or _model_from_aegis_text(row.get("text") or "")
-                    if hinted:
-                        cur_model = hinted
-                    if row.get("cls") == "c-agent" and cur_model and not row.get("model"):
-                        row["model"] = cur_model
-                    prev = rows[-1] if rows else None
-                    if prev and prev.get("text") == _CYBER_SHORT and row.get("text") == _CYBER_SHORT:
-                        continue
-                    rows.append(row)
+        with path.open("rb") as fh:
+            if start_off:
+                fh.seek(start_off)
+            if skip_partial:
+                start_off += len(fh.readline())
+            cur_model, end_off, pending = _feed_compact_rows(fh, rows, cur_model, start_off)
     except OSError:
         return b"", size
-    blob = "".join(json.dumps(r, ensure_ascii=False) + "\n" for r in rows)
-    return blob.encode("utf-8"), size
+    with _COMPACT_LOCK:
+        _COMPACT_CACHE[key] = (ino, end_off, max_rows, cur_model, rows)
+        while len(_COMPACT_CACHE) > 16:
+            _COMPACT_CACHE.pop(next(iter(_COMPACT_CACHE)))
+    out_rows = rows
+    if pending:
+        out_rows = deque(rows, maxlen=max_rows)
+        _feed_compact_line(pending, out_rows, cur_model)
+    blob = "".join(json.dumps(r, ensure_ascii=False) + "\n" for r in out_rows)
+    return blob.encode("utf-8"), end_off + len(pending)

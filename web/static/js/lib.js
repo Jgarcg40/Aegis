@@ -350,6 +350,16 @@ export function closeStreams() {
   for (const k of Object.keys(state.es)) { try { state.es[k].close(); } catch {} delete state.es[k]; }
 }
 
+// Modo de sesión de un harness tal como lo da su CLI, en español.
+const AUTH_MODE_ES = {
+  "subscription": "suscripción", "claude.ai": "suscripción", "claudeai": "suscripción", "oauth": "suscripción",
+  "oauth_token": "suscripción", "chatgpt": "suscripción", "api-key": "clave de API", "api_key": "clave de API",
+  "apikey": "clave de API", "expired": "caducado", "none": "sin sesión",
+};
+export function authModeLabel(mode, fallback = "suscripción") {
+  const m = String(mode || "").trim();
+  return m ? (AUTH_MODE_ES[m.toLowerCase()] || m) : fallback;
+}
 export function fmtDur(s) { s = Math.max(0, Number(s || 0)); const h = Math.floor(s / 3600), m = Math.floor((s % 3600) / 60), sec = Math.floor(s % 60); return (h ? `${h}h ` : "") + `${m}m ${String(sec).padStart(2,"0")}s`; }
 export function fmtDurShort(s) {
   s = Math.max(0, Number(s || 0));

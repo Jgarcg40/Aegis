@@ -1,4 +1,4 @@
-import { $, ICON, VIEW_TITLES, api, cardTarget, cardTitle, closeStreams, el, heroShield, state, toast } from "./lib.js";
+import { $, ICON, VIEW_TITLES, api, authModeLabel, cardTarget, cardTitle, closeStreams, el, heroShield, state, toast } from "./lib.js";
 import { ctfChip, fmtRunWhen, paintLiveChip, sshBit, sshChip, statusBadge } from "./runinfo.js";
 import { loadingBox, renderRunDetail } from "./rundetail.js";
 import { precargarConsola } from "./console.js";
@@ -288,8 +288,8 @@ export async function _refreshHeader(opts) {
   const cu = d.cursor || {};
   mini.appendChild(line(d.image_ok, "Imagen sandbox", d.image_ok ? "lista" : "falta", `Imagen '${d.image || "aegis-runner:latest"}' construida con Docker (make image): SO + herramientas del agente. Si está lista, Docker está activo.`));
   mini.appendChild(line(!!d.opencode, "OpenCode", d.opencode ? "listo" : "falta", "Binario de OpenCode en el host (el harness/cerebro que corre en el sandbox)."));
-  mini.appendChild(line(!!cx.logged_in, "Codex", cx.logged_in ? (cx.auth_mode || "ChatGPT") : (cx.binary ? "sin sesión" : "ausente"), "Codex CLI en el host (harness). Inicia sesión con ChatGPT en Modelos. Ausente = no hay binario; instálalo y refresca Modelos."));
-  mini.appendChild(line(!!cl.logged_in, "Claude Code", cl.logged_in ? (cl.auth_mode || "suscripción") : (cl.expired ? "caducado" : (cl.binary ? "sin sesión" : "ausente")), "Claude Code nativo en el host (harness). Inicia sesión en Modelos o con claude auth login. Caducado = hay que iniciar sesión otra vez."));
+  mini.appendChild(line(!!cx.logged_in, "Codex", cx.logged_in ? authModeLabel(cx.auth_mode) : (cx.binary ? "sin sesión" : "ausente"), "Codex CLI en el host (harness). Inicia sesión con ChatGPT en Modelos. Ausente = no hay binario; instálalo y refresca Modelos."));
+  mini.appendChild(line(!!cl.logged_in, "Claude Code", cl.logged_in ? authModeLabel(cl.auth_mode) : (cl.expired ? "caducado" : (cl.binary ? "sin sesión" : "ausente")), "Claude Code nativo en el host (harness). Inicia sesión en Modelos o con claude auth login. Caducado = hay que iniciar sesión otra vez."));
   mini.appendChild(line(!!cu.logged_in, "Cursor", cu.logged_in ? "suscripción" : (cu.binary ? "sin sesión" : "ausente"), "Cursor Agent en el host. Inicia sesión con la suscripción en Modelos (agent login)."));
   const readyCount = [d.image_ok, d.opencode, cx.logged_in, cl.logged_in, cu.logged_in].filter(Boolean).length;
   const sum = $("#doctor-sum");

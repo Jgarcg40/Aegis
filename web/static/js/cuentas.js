@@ -1,4 +1,4 @@
-import { $, ICON, ansiScreen, api, copyBtn, el, evtSource, state, toast } from "./lib.js";
+import { $, ICON, ansiScreen, api, authModeLabel, copyBtn, el, evtSource, state, toast } from "./lib.js";
 import { catalogFresh, dropCatalog, loadCatalog, refreshHeader, render } from "./shell.js";
 import { loadingBox } from "./rundetail.js";
 import { closeModal, openModal } from "./modals.js";
@@ -31,13 +31,13 @@ export async function renderCuentas(view, gen) {
   hgrid.appendChild(el("div", { class: "prov" },
     el("div", { class: "p-head" }, el("span", { class: "p-name" }, "Codex CLI"), el("span", { class: "status-badge " + (cx.logged_in ? "subscription" : (cxAvail ? "logged_out" : "off")) }, cx.logged_in ? "suscripción" : (cxAvail ? "sin sesión" : "ausente"))),
     el("div", { class: "model-chips" }, ...(cx.models || []).slice(0, 10).map((m) => el("span", { class: "chip" }, m.id || m))),
-    el("p", { class: "prov-note" }, cx.logged_in ? `ChatGPT · modo ${cx.auth_mode || "chatgpt"}` : (cxAvail ? "Inicia sesión con ChatGPT. El run montará la sesión sola." : "No encuentro Codex. Luego: curl -fsSL https://chatgpt.com/codex/install.sh | sh · Refresca el catálogo.")),
+    el("p", { class: "prov-note" }, cx.logged_in ? `ChatGPT · modo ${authModeLabel(cx.auth_mode)}` : (cxAvail ? "Inicia sesión con ChatGPT. El run montará la sesión sola." : "No encuentro Codex. Luego: curl -fsSL https://chatgpt.com/codex/install.sh | sh · Refresca el catálogo.")),
     harnessAuthButtons("codex", cx),
   ));
   hgrid.appendChild(el("div", { class: "prov" },
     el("div", { class: "p-head" }, el("span", { class: "p-name" }, "Claude Code"), el("span", { class: "status-badge " + (clh.logged_in ? "subscription" : (clh.available ? "logged_out" : "off")) }, clh.logged_in ? "suscripción" : (clh.expired ? "caducado" : (clh.available ? "sin sesión" : "ausente")))),
     chipsPlegados(clh.models || []),
-    el("p", { class: "prov-note" }, clh.logged_in ? `Claude.ai · modo ${clh.auth_mode || "subscription"}` : (clh.expired ? "El refresh de esta máquina ya no vale. Pulsa Iniciar sesión y termina en el navegador; un access de 8 h caducado no es esto." : (clh.available ? "Binario listo. Inicio de sesión con suscripción Claude.ai." : "No encuentro ~/.local/bin/claude. Luego: curl -fsSL https://claude.ai/install.sh | bash · Refresca el catálogo."))),
+    el("p", { class: "prov-note" }, clh.logged_in ? `Claude.ai · modo ${authModeLabel(clh.auth_mode)}` : (clh.expired ? "El refresh de esta máquina ya no vale. Pulsa Iniciar sesión y termina en el navegador; un access de 8 h caducado no es esto." : (clh.available ? "Binario listo. Inicio de sesión con suscripción Claude.ai." : "No encuentro ~/.local/bin/claude. Luego: curl -fsSL https://claude.ai/install.sh | bash · Refresca el catálogo."))),
     harnessAuthButtons("claude", clh),
   ));
   hgrid.appendChild(el("div", { class: "prov" },

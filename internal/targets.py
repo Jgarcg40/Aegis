@@ -3,6 +3,8 @@ from __future__ import annotations
 import csv
 import ipaddress
 import re
+import socket
+import time
 from dataclasses import dataclass
 from pathlib import Path
 from urllib.parse import urlparse
@@ -10,6 +12,63 @@ from urllib.parse import urlparse
 _HOSTPORT = re.compile(
     r"^(?P<host>(?:\d{1,3}(?:\.\d{1,3}){3})|(?:\[[0-9a-fA-F:]+\])):(?P<port>\d{1,5})$"
 )
+
+_DOMAIN_RE = re.compile(
+    r"^(?P<host>[a-zA-Z0-9](?:[a-zA-Z0-9-]{0,61}[a-zA-Z0-9])?"
+    r"(?:\.[a-zA-Z0-9](?:[a-zA-Z0-9-]{0,61}[a-zA-Z0-9])?)*\.(?P<tld>[a-zA-Z]{2,63}))"
+    r"(?::(?P<port>\d{1,5}))?(?P<path>/.*)?$"
+)
+_FILE_EXTS = frozenset({
+    "txt", "csv", "json", "yaml", "yml", "conf", "cfg", "log", "xml", "ini",
+})
+_DNS_CACHE: dict[str, tuple[float, tuple[str, ...]]] = {}
+_DNS_TTL_S = 300.0
+_DNS_NEG_TTL_S = 15.0
+
+
+def _norm_ip(ip: str) -> ipaddress.IPv4Address | ipaddress.IPv6Address | None:
+    try:
+        addr = ipaddress.ip_address(str(ip or "").strip().strip("[]"))
+    except ValueError:
+        return None
+    if isinstance(addr, ipaddress.IPv6Address) and addr.ipv4_mapped is not None:
+        return addr.ipv4_mapped
+    return addr
+
+
+def resolve_host_ips(host: str) -> tuple[str, ...]:
+    """Resuelve IPs (IPv4/IPv6) de un dominio con caché TTL; no cachea fallos DNS y filtra loopback/link-local."""
+    h = str(host or "").strip().strip("[]").lower()
+    if not h:
+        return ()
+    lit = _norm_ip(h)
+    if lit is not None:
+        return (str(lit),)
+    now = time.monotonic()
+    cached = _DNS_CACHE.get(h)
+    if cached is not None:
+        ttl = _DNS_TTL_S if cached[1] else _DNS_NEG_TTL_S
+        if (now - cached[0]) < ttl:
+            return cached[1]
+    ips: list[str] = []
+    seen: set[str] = set()
+    try:
+        for info in socket.getaddrinfo(h, None, type=socket.SOCK_STREAM):
+            raw_ip = str(info[4][0]).split("%", 1)[0]
+            addr = _norm_ip(raw_ip)
+            if addr is None:
+                continue
+            if addr.is_loopback or addr.is_link_local or addr.is_unspecified or addr.is_multicast:
+                continue
+            norm = str(addr)
+            if norm not in seen:
+                seen.add(norm)
+                ips.append(norm)
+    except OSError:
+        pass
+    res = tuple(ips)
+    _DNS_CACHE[h] = (now, res)
+    return res
 
 
 @dataclass(frozen=True)
@@ -20,14 +79,13 @@ class Target:
     port: int | None = None
 
     def asset(self) -> str:
-        if self.port:
+        if self.port and self.kind != "url":
             return f"{self.value}:{self.port}"
         return self.value
 
     def in_scope_ip(self, ip: str) -> bool:
-        try:
-            addr = ipaddress.ip_address(ip)
-        except ValueError:
+        addr = _norm_ip(ip)
+        if addr is None:
             return False
         if self.kind == "cidr":
             return addr in ipaddress.ip_network(self.value, strict=False)
@@ -43,7 +101,7 @@ class Target:
             try:
                 return addr == ipaddress.ip_address(host)
             except ValueError:
-                return False
+                return any(addr == ipaddress.ip_address(x) for x in resolve_host_ips(host))
         return False
 
 
@@ -109,11 +167,21 @@ def parse_one(item: str) -> Target:
         addr = ipaddress.ip_address(item)
         kind = "ipv4" if addr.version == 4 else "ipv6"
         return Target(raw=item, kind=kind, value=str(addr))
-    except ValueError as exc:
-        raise ValueError(
-            f"target no reconocido: {item}. "
-            "Usa IPv4, IPv6, IP:puerto, CIDR, URL http(s) o un archivo/CSV."
-        ) from exc
+    except ValueError:
+        pass
+    dm = _DOMAIN_RE.match(item)
+    if dm and dm.group("tld").lower() not in _FILE_EXTS:
+        port_s = dm.group("port")
+        port_v = int(port_s) if port_s else None
+        if port_v is not None and not 1 <= port_v <= 65535:
+            raise ValueError(f"puerto inválido: {item}")
+        scheme = "http" if port_v == 80 else "https"
+        url = f"{scheme}://{item}"
+        return Target(raw=url, kind="url", value=url, port=port_v)
+    raise ValueError(
+        f"target no reconocido: {item}. "
+        "Usa IPv4, IPv6, IP:puerto, CIDR, dominio (hola.es), URL http(s) o un archivo/CSV."
+    )
 
 
 def _from_file(path: Path) -> list[Target]:

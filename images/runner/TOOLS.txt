@@ -27,8 +27,16 @@ netexec / crackmapexec, bloodhound.py, certipy-ad, bloodyAD, responder,
 evil-winrm, kerbrute, windows-binaries, wine, mingw-w64, powershell
 
 Web
-sqlmap, commix, mitmproxy, zaproxy, burpsuite (GUI; sin DISPLAY es limitado),
-caido-cli, jwt-tool, hakrawler
+sqlmap, commix, mitmproxy, zaproxy, burpsuite (GUI; usar xvfb-run),
+caido-cli, jwt-tool, hakrawler, interactsh-client (OAST: Blind SSRF/XXE/RCE/XSS),
+playwright + chromium headless (PLAYWRIGHT_BROWSERS_PATH=/opt/ms-playwright;
+en scripts Python pasar args=["--no-sandbox","--disable-dev-shm-usage"],
+o usar el helper `aegis-pw <URL> [--screenshot out.png] [--dump-html out.html] [--cookies-out ck.json] [--json]`
+para SPAs, XHR/fetch, DOM renderizado, cookies y capturas de evidencia)
+
+GUI / RDP headless
+xvfb-run (Xvfb), xdotool, scrot, xfreerdp3 / xfreerdp,
+AEGIS_RDP_PASS='<clave>' aegis-rdp-gui --host IP --user U --screenshot /workspace/rdp.png [--key ...] [--type ...]
 
 Credenciales
 hydra, medusa, ncrack, john, hashcat, hashid, seclists, wordlists, cewl

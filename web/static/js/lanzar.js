@@ -49,9 +49,9 @@ export async function renderLanzar(view, gen) {
     el("div", { class: "form-sec-body" }, ...children),
   );
 
-  const targetHint = el("span", { class: "hint" }, "IPv4/IPv6, IP:puerto, CIDR, URL http(s), CSV o ruta a un archivo con la lista. Obligatorio: tiene que haber una IP.");
+  const targetHint = el("span", { class: "hint" }, "IPv4/IPv6, IP:puerto, CIDR, dominio (hola.es), URL http(s), CSV o ruta a un archivo con la lista.");
   const targetField = el("div", { class: "field" }, el("label", {}, "Objetivo"),
-    el("input", { type: "text", id: "f-target", placeholder: "10.0.8.10 · IP:puerto · CIDR · URL · lista CSV" }),
+    el("input", { type: "text", id: "f-target", placeholder: "10.0.8.10 · IP:puerto · CIDR · hola.es · https://... · lista CSV" }),
     targetHint);
 
   const titleField = el("div", { class: "field" }, el("label", {}, "Título del run"),
@@ -130,18 +130,23 @@ export async function renderLanzar(view, gen) {
   const BACKUP_HINT = "Otro harness o cuenta. Entra si el principal se queda sin crédito o sesión, se cae, vuelve vacío una y otra vez o lo corta una salvaguarda, y se queda el resto del run. Vacío = sin respaldo: en esos casos el run se pausa.";
   const backupHint = el("span", { class: "hint" }, BACKUP_HINT);
 
-  const ollamaLocal = () => (cat.local || []).find((l) => l.provider === "ollama") || {};
+  const localEntry = (prov) => (cat.local || []).find((l) => l.provider === prov) || {};
   const onModelChange = () => {
     const v = modelSel.value || "";
     const ollamaPick = v.startsWith("ollama/");
     const vllmPick = v.startsWith("vllm/");
-    const ol = ollamaLocal();
+    const ol = localEntry("ollama");
+    const vl = localEntry("vllm");
     const ollamaReady = ollamaPick && (ol.models || []).length;
-    endpointField.classList.toggle("hidden", !vllmPick);
-    modelIdField.classList.toggle("hidden", !vllmPick);
+    const vllmReady = vllmPick && !!(vl.endpoint && (vl.models || []).length);
+    endpointField.classList.toggle("hidden", !vllmPick || vllmReady);
+    modelIdField.classList.toggle("hidden", !vllmPick || vllmReady);
     if (ollamaReady) {
       $("#f-endpoint").value = ol.endpoint || "";
       $("#f-modelid").value = v.slice("ollama/".length);
+    } else if (vllmReady) {
+      $("#f-endpoint").value = vl.endpoint || "";
+      $("#f-modelid").value = v.slice("vllm/".length);
     }
     fillBackupModels();
   };
@@ -457,7 +462,7 @@ export async function renderLanzar(view, gen) {
     } else {
       targetHint.textContent = ssh
         ? "Objetivo. Vacío = la máquina SSH. No pongas el salto otra vez."
-        : "IPv4/IPv6, IP:puerto, CIDR, URL http(s), CSV o archivo. Obligatorio: tiene que haber una IP.";
+        : "IPv4/IPv6, IP:puerto, CIDR, dominio (hola.es), URL http(s), CSV o archivo.";
     }
   };
   ctfToggle.addEventListener("click", () => {
@@ -489,11 +494,12 @@ export async function renderLanzar(view, gen) {
     const v = modelSel.value || "";
     const ollamaPick = v.startsWith("ollama/");
     const vllmPick = v.startsWith("vllm/");
-    const ol = ollamaLocal();
+    const ol = localEntry("ollama");
+    const vl = localEntry("vllm");
     const body = {
       target: $("#f-target").value, mode, harness: harnessSel.value || "", model: v,
-      model_id: ollamaPick ? v.slice("ollama/".length) : (vllmPick ? $("#f-modelid").value : ""),
-      endpoint: ollamaPick ? (ol.endpoint || "") : (vllmPick ? $("#f-endpoint").value : ""),
+      model_id: ollamaPick ? v.slice("ollama/".length) : (vllmPick ? ($("#f-modelid").value.trim() || v.slice("vllm/".length)) : ""),
+      endpoint: ollamaPick ? (ol.endpoint || "") : (vllmPick ? ($("#f-endpoint").value.trim() || vl.endpoint || "") : ""),
       title: $("#f-title").value, note: $("#f-note").value, timeout: $("#f-timeout").value || "6h", persist, conscience, authorized: true,
       backup_harness: backupHarnessSel.value || "",
       backup_model: backupHarnessSel.value ? (backupModelSel.value || "") : "",

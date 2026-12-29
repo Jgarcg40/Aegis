@@ -7,7 +7,7 @@ from pathlib import Path
 from typing import Any
 
 from internal.engage import flag_kinds, next_move
-from internal.flagspec import clean_flags, collect_wraps, flag_rejections, load_contract, progress
+from internal.flagspec import _token_ok, clean_flags, collect_wraps, extract_flag_value, flag_rejections, load_contract, progress
 from internal.identities import overlay_graph, public_identities
 from internal.report import load_findings
 from internal.targets import target_str
@@ -103,9 +103,9 @@ def _disk_flag_map(root: Path) -> dict[str, str]:
                 text = path.read_text(encoding="utf-8", errors="replace")
             except OSError:
                 continue
-            line = next((ln.strip() for ln in text.splitlines() if ln.strip()), "")
-            if line and not flag_rejections(root, [line.split()[0]]):
-                out[kind] = line[:160]
+            val = extract_flag_value(text)
+            if val and not flag_rejections(root, [val.split()[0]]):
+                out[kind] = val[:160]
     return out
 
 
@@ -131,8 +131,13 @@ def _best_flag(flags: list[dict[str, Any]], kind: str, prefer: str = "") -> dict
         cands.append(f)
     if prefer:
         for f in cands:
-            if str(f.get("value") or "").strip() == prefer:
+            if str(f.get("value") or "").strip().lower() == prefer.lower():
                 return f
+        # Si prefer no es un token de flag válido pero engagement.json sí tiene uno limpio, priorizarlo
+        if not _token_ok(prefer):
+            for f in reversed(cands):
+                if _token_ok(str(f.get("value") or "")):
+                    return f
         return {"kind": want, "value": prefer, "path": "", "ts": str((cands[-1] if cands else {}).get("ts") or "")}
     return cands[-1] if cands else None
 

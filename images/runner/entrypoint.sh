@@ -1391,6 +1391,9 @@ else
   AEGIS_CURL="$(command -v curl || true)"
 fi
 export AEGIS_CURL
+if [[ -d /opt/go/bin ]]; then
+  export PATH="/opt/go/bin:$PATH"
+fi
 export PATH="$WS/bin:$PATH"
 
 if [[ "${AEGIS_SMOKE:-0}" == "1" ]]; then

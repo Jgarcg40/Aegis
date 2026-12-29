@@ -46,12 +46,15 @@ export function classifyRaw(line) {
 export const CONSOLE_CYBER_RE = /safeguards flagged|cyber-related safeguards|api_refusal_category|intentionally broad|legitimate cybersecurity|this request triggered|model_refusal|capabilities faster|trusted access for cyber|chatgpt\.com\/cyber|offensive exploitation/i;
 export const CONSOLE_PROMPT_LEAK_RE = /^(STEER \(obligatorio\)|Target y avance en |Este es un laboratorio de ciberseguridad autorizado|Lab autorizado del operador|Instrucción del operador \(obligatoria\)|Sesión nueva\.( Sigue| No abras)|SALVAGUARDA\.|No abras (STATE\.md|BRIEF\.md|john)|No leas findings\/\*\.json|No reescribas RESUME\.md|Narra en castellano\. No pares|YA HAY ACCESO al objetivo|El vector de entrada YA cumplió|Empieza ahora\. No preguntes|Sigue solo RESUME\.md|Si hay hold=, es usuario y vía|No rehagas ids cubiertos|DOCUMENTA el impacto en findings)/i;
 export const CONSOLE_ARGV_RE = /^\[aegis\] (claude --print --|claude print exit=|codex exec --|foothold detectado →|foothold presente →|de-escala salvaguarda →|— conciencia: salvaguarda)|--dangerously-skip-permissions|--dangerously-bypass-approvals/i;
+export const CONSOLE_PROVIDER_BLOCK_RE = /^\s*(?:\S+Z\s+)?ActionRequiredError:[^\n]*(?:request blocked|usage guidelines|usage policy|less sensitive prompt)/i;
 export const CONSOLE_CYBER_SHORT = "SALVAGUARDA · cyber — el modelo cortó este turno.";
+export const CONSOLE_BLOCK_SHORT = "SALVAGUARDA · el proveedor bloqueó la petición.";
 
 export function polishConsoleRow(r) {
   if (!r) return null;
   const t = String(r.text || "").trim();
   if (!t) return null;
+  if (CONSOLE_PROVIDER_BLOCK_RE.test(t)) return { ...r, cls: "c-guard", text: CONSOLE_BLOCK_SHORT };
   if (CONSOLE_CYBER_RE.test(t)) return { ...r, cls: "c-guard", text: CONSOLE_CYBER_SHORT };
   if (CONSOLE_PROMPT_LEAK_RE.test(t) || CONSOLE_ARGV_RE.test(t)) return null;
   if (/salvaguarda/i.test(t) && r.cls === "c-sys") return { ...r, cls: "c-guard" };
@@ -241,6 +244,11 @@ export function formatConsoleLine(raw) {
   }
   t = t.trim();
   if (!t) return null;
+  if (CONSOLE_PROVIDER_BLOCK_RE.test(t)) {
+    ts = ts || _consoleLastTs;
+    if (ts) _consoleLastTs = ts;
+    return { cls: "c-guard", text: CONSOLE_BLOCK_SHORT, ts };
+  }
   if (CONSOLE_CYBER_RE.test(t)) {
     ts = ts || _consoleLastTs;
     if (ts) _consoleLastTs = ts;

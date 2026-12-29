@@ -54,8 +54,15 @@ def _redes(targets: Iterable[str]) -> list[ipaddress.IPv4Network | ipaddress.IPv
             h = h.split(":", 1)[0]
         try:
             redes.append(ipaddress.ip_network(h, strict=False))
-        except ValueError:
             continue
+        except ValueError:
+            pass
+        from internal.targets import resolve_host_ips
+        for ip_s in resolve_host_ips(h):
+            try:
+                redes.append(ipaddress.ip_network(ip_s, strict=False))
+            except ValueError:
+                continue
     return redes
 
 

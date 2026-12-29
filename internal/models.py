@@ -217,7 +217,21 @@ def opencode_config(resolved: ResolvedModel, command_timeout_ms: int) -> dict:
         "agent": agents,
         "server": {"hostname": "127.0.0.1"},
     }
-    if provider in {"ollama", "vllm"}:
+    if provider == "vllm":
+        cfg["provider"] = {
+            "vllm": {
+                "npm": "@ai-sdk/openai",
+                "name": "vllm (Aegis)",
+                "options": {"baseURL": resolved.endpoint, "apiKey": "local"},
+                "models": {
+                    model: {
+                        "name": model,
+                        "limit": {"context": 524288, "output": 32768},
+                    }
+                },
+            }
+        }
+    elif provider == "ollama":
         cfg["provider"] = {
             provider: {
                 "npm": "@ai-sdk/openai-compatible",

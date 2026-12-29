@@ -22,6 +22,7 @@ from typing import Any
 
 from internal.escritura import escribir, escribir_atomico, leer_estado
 from internal.flagspec import clean_flags
+from internal.sessioncap import PROVIDER_BLOCK_RX
 
 FIRST_REVIEW_S = 20 * 60
 TIGHT_S = 12 * 60
@@ -32,6 +33,9 @@ RETRY_S = 5 * 60
 RETRY_MAX_S = 20 * 60
 LLM_TIMEOUT_S = 90
 HARNESS_REVIEW_S = 180
+# Modelos locales (vLLM/Ollama) comparten GPU con el agente y piensan más lento que APIs cloud.
+LOCAL_LLM_TIMEOUT_S = 240
+LOCAL_HARNESS_REVIEW_S = 360
 CONSOLE_CHARS = 24_000
 CMD_KEEP = 40
 INTENT_KEEP = 16
@@ -950,6 +954,8 @@ def provider_blocked(text: str) -> bool:
         return True
     if "cyber_policy" in t or "turn.failed" in t:
         return True
+    if "request blocked by anthropic" in t or PROVIDER_BLOCK_RX.search(text or ""):
+        return True
     return False
 
 
@@ -1163,6 +1169,8 @@ def write_backend(
     xdg_data_home: Path | None = None,
     backup_harness: str = "",
     backup_model: str = "",
+    opencode_endpoint: str = "",
+    backup_opencode_endpoint: str = "",
 ) -> Path:
     """El juez usa la misma cuenta/harness que el run. Sin campo extra en Lanzar.
     Va fuera de la carpeta del run: el contenedor la monta en escritura."""
@@ -1181,6 +1189,8 @@ def write_backend(
         # El respaldo que se eligió al lanzar: el juez solo pasa a ese (ver active_backup)
         "backup_harness": (backup_harness or "").strip().lower(),
         "backup_model": (backup_model or "").strip(),
+        "opencode_endpoint": (opencode_endpoint or "").strip(),
+        "backup_opencode_endpoint": (backup_opencode_endpoint or "").strip(),
     }
     tmp = dest.with_name(dest.name + ".tmp")
     tmp.unlink(missing_ok=True)
@@ -1234,7 +1244,12 @@ def load_run_backend(out_dir: Path | None) -> dict[str, Any]:
     cfg = _primary_backend(Path(out_dir))
     bak = active_backup(Path(out_dir)) if cfg else None
     if bak:
-        cfg = {**cfg, "harness": bak[0], "model": bak[1]}
+        cfg = {
+            **cfg,
+            "harness": bak[0],
+            "model": bak[1],
+            "opencode_endpoint": str(cfg.get("backup_opencode_endpoint") or ""),
+        }
     return cfg
 
 
@@ -1662,6 +1677,44 @@ def _shot_codex(
     return text
 
 
+_LOCAL_HTTP_JUDGE_PY = (
+    "import json, sys, urllib.request; "
+    "cfg = json.load(open(sys.argv[1], encoding='utf-8')); "
+    "body = json.dumps({'model': cfg['model'], 'messages': [{'role': 'user', 'content': cfg['prompt']}], "
+    "'temperature': 0.1, 'max_tokens': 8192}).encode('utf-8'); "
+    "req = urllib.request.Request(cfg['url'], data=body, headers={'Content-Type': 'application/json', 'Authorization': 'Bearer local'}); "
+    "resp = urllib.request.urlopen(req, timeout=int(cfg['timeout'])); "
+    "data = json.loads(resp.read().decode('utf-8', errors='replace')); "
+    "msg = ((data.get('choices') or [{}])[0].get('message') or {}); "
+    "txt = (msg.get('content') or '').strip(); "
+    "sys.stdout.write(txt)"
+)
+
+
+def _judge_local_endpoint(model: str, endpoint: str = "") -> tuple[str, str, str] | None:
+    """Devuelve (provider, model_id, base_url_v1) si el modelo es vllm/* u ollama/*."""
+    if "/" not in model:
+        return None
+    provider, model_id = model.split("/", 1)
+    provider = provider.strip().lower()
+    model_id = model_id.strip()
+    if provider not in {"vllm", "ollama"} or not model_id:
+        return None
+    from internal.config import load_config
+    from internal.models import _normalize_endpoint
+
+    raw_ep = (endpoint or "").strip()
+    if not raw_ep:
+        try:
+            raw_ep = load_config().model(provider).endpoint
+        except Exception:  # noqa: BLE001
+            raw_ep = ""
+    ep = _normalize_endpoint(raw_ep, provider)
+    if not ep:
+        return None
+    return provider, model_id, ep.rstrip("/")
+
+
 def _shot_opencode(
     cfg: dict[str, Any],
     out_dir: Path,
@@ -1670,6 +1723,38 @@ def _shot_opencode(
     cwd: Path | None = None,
     timeout: int | None = None,
 ) -> str:
+    ws = Path(cwd) if cwd is not None else review_ws_root(out_dir)
+    ws.mkdir(parents=True, exist_ok=True)
+    model = str(cfg.get("model") or "")
+    local_ep = _judge_local_endpoint(model, str(cfg.get("opencode_endpoint") or ""))
+    if local_ep is not None:
+        # El juez no usa herramientas: con vLLM/Ollama basta una llamada a /chat/completions
+        # desde su contenedor.
+        _provider, model_id, ep = local_ep
+        eff_timeout = LOCAL_LLM_TIMEOUT_S if timeout is None else max(timeout, LOCAL_HARNESS_REVIEW_S)
+        req_dir = Path(tempfile.mkdtemp(prefix="aegis-juez-oc-"))
+        req_path = req_dir / "req.json"
+        req_payload = {
+            "url": f"{ep}/chat/completions",
+            "model": model_id,
+            "prompt": prompt,
+            "timeout": max(30, eff_timeout - 5),
+        }
+        req_path.write_text(json.dumps(req_payload, ensure_ascii=False), encoding="utf-8")
+        env = os.environ.copy()
+        env["OPENCODE_CONFIG"] = str(req_path)
+        args = ["/usr/bin/env", "python3", "-I", "-c", _LOCAL_HTTP_JUDGE_PY, str(req_path)]
+        try:
+            return _run_cmd(
+                args,
+                env,
+                cwd=ws,
+                timeout=eff_timeout,
+                last_path=_ultima(out_dir),
+            )
+        finally:
+            shutil.rmtree(req_dir, ignore_errors=True)
+
     from internal.auth import opencode_bin
 
     bin_p = opencode_bin()
@@ -1677,9 +1762,6 @@ def _shot_opencode(
         return ""
     env = os.environ.copy()
     env["XDG_DATA_HOME"] = str(judge_xdg(cfg, out_dir))
-    ws = Path(cwd) if cwd is not None else review_ws_root(out_dir)
-    ws.mkdir(parents=True, exist_ok=True)
-    model = str(cfg.get("model") or "")
     args = [str(bin_p), "run", "--dir", str(ws)]
     if model:
         args += ["--model", model]
@@ -1701,7 +1783,7 @@ def _shot_opencode(
 # su sesión (rw: el token se renueva) y la copia que revisa (ro). Nada más del home.
 # AEGIS_JUEZ_EN_HOST=1 lo vuelve a lanzar en el host (solo para diagnosticar).
 _JUEZ_ENV = ("HOME", "CLAUDE_CONFIG_DIR", "CODEX_HOME", "XDG_DATA_HOME", "XDG_CONFIG_HOME",
-             "IS_SANDBOX", "CLAUDE_CODE_SANDBOXED", "CURSOR_INVOKED_AS", "LANG", "LC_ALL", "TERM")
+             "OPENCODE_CONFIG", "IS_SANDBOX", "CLAUDE_CODE_SANDBOXED", "CURSOR_INVOKED_AS", "LANG", "LC_ALL", "TERM")
 
 
 RED_JUEZ = "aegis-juez"
@@ -1810,6 +1892,9 @@ def _orden_contenedor(args: list[str], env: dict[str, str], cwd: Path | None,
     if entorno.get("XDG_CONFIG_HOME"):
         # Cursor guarda su sesión en ~/.config/cursor: solo esa carpeta, no todo ~/.config
         escritura.add(Path(entorno["XDG_CONFIG_HOME"]) / "cursor")
+    if entorno.get("OPENCODE_CONFIG"):
+        # Config puntual del proveedor local (vLLM/Ollama), montada solo lectura
+        lectura.add(Path(entorno["OPENCODE_CONFIG"]).parent)
     escritura.update(rw)
     entorno.setdefault("HOME", "/tmp/juez-home")
     nombre = "aegis-juez-" + secrets.token_hex(6)
@@ -1819,7 +1904,7 @@ def _orden_contenedor(args: list[str], env: dict[str, str], cwd: Path | None,
     orden = ["docker", "run", "--rm", "--name", nombre, "-i",
              "--label", f"aegis.juez.hasta={int(hasta or time.time() + 3600)}",
              "--network", red or _red_juez(), "--cap-drop", "ALL", "--security-opt", "no-new-privileges",
-             "--memory", "2g", "--cpus", "1.5", "--pids-limit", "512",
+             "--memory", "6g", "--cpus", "1.5", "--pids-limit", "512",
              "--read-only", "--tmpfs", "/tmp:rw,size=512m,mode=1777",
              "--user", f"{os.getuid()}:{os.getgid()}", "--entrypoint", str(binario)]
     for ruta in sorted(lectura - escritura):

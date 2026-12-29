@@ -8,6 +8,8 @@ from collections import deque
 from pathlib import Path
 from typing import Any
 
+from internal.sessioncap import PROVIDER_BLOCK_RX
+
 MAX_TEXT = 800
 MAX_SPEECH = 32_000
 MAX_ROWS = 12_000
@@ -47,6 +49,7 @@ _ARGV_DUMP = re.compile(
     re.I,
 )
 _CYBER_SHORT = "SALVAGUARDA · cyber — el modelo cortó este turno."
+_BLOCK_SHORT = "SALVAGUARDA · el proveedor bloqueó la petición."
 _CODEX_TMP_HOME_WARN = re.compile(
     r"could not create PATH aliases|Refusing to create helper binaries under temporary dir",
     re.I,
@@ -80,6 +83,11 @@ def polish_row(row: dict[str, str] | None) -> dict[str, str] | None:
         return None
     if _CODEX_TMP_HOME_WARN.search(text):
         return None
+    if PROVIDER_BLOCK_RX.search(text):
+        out = dict(row)
+        out["cls"] = "c-guard"
+        out["text"] = _BLOCK_SHORT
+        return out
     if _CYBER_NOISE.search(text):
         out = dict(row)
         out["cls"] = "c-guard"
@@ -393,7 +401,7 @@ def _feed_compact_line(raw_b: bytes, rows: deque, cur_model: str) -> str:
         if row.get("cls") == "c-agent" and cur_model and not row.get("model"):
             row["model"] = cur_model
         prev = rows[-1] if rows else None
-        if prev and prev.get("text") == _CYBER_SHORT and row.get("text") == _CYBER_SHORT:
+        if prev and prev.get("text") in {_CYBER_SHORT, _BLOCK_SHORT} and row.get("text") == prev.get("text"):
             continue
         rows.append(row)
     return cur_model

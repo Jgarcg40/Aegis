@@ -37,6 +37,8 @@ El proyecto está en desarrollo. Se usan cuatro harnesses:  **Claude Code**,  **
 - **Una ejecución activa a la vez**, con cola FIFO. El botón **Lanzar / Encolar** inicia el run o lo deja esperando; el widget **Cola** permite quitar una entrada que aún no ha arrancado.
 - **Un agente ejecutor por auditoría**, mediante un cliente de modelos como Claude Code, OpenCode, Codex CLI o Cursor Agent.
 - **Entorno Docker por ejecución**, con herramientas de seguridad y límites de recursos configurables.
+- **Objetivos por IP, CIDR, `IP:puerto`, dominio o URL**. Con un dominio, el alcance se comprueba con las IP a las que resuelve.
+- **Navegador y escritorio remoto en el contenedor**: `aegis-pw` (Chromium con Playwright) abre webs con JavaScript y hace capturas; `aegis-rdp-gui` entra por RDP sin pantalla y captura la sesión. La imagen trae también `interactsh-client` y plantillas de Nuclei.
 - **Seguimiento en el navegador**: consola, cadena, cuentas, cuaderno, comandos, red, archivos, hallazgos e informe.
 - **Banda de misión** en Operar: tiempo, tokens, cuentas, hipótesis, findings, comandos y conciencia. El bloque Sistema (RAM, CPU, jobs) queda plegado.
 - **Memoria de trabajo dentro del run**, almacenada en archivos y separada de la conversación del modelo.
@@ -62,6 +64,20 @@ La conciencia combina reglas del orquestador con una revisión mediante un model
 La revisión se realiza fuera del contenedor del agente, en un contexto separado. Por defecto utiliza la integración y el modelo asociados al run (el de respaldo, si el run ya pasó a él). Un contexto separado no significa necesariamente un modelo distinto ni una evaluación independiente.
 
 El modelo que revisa (el **juez**, que también comprueba los hallazgos al cierre) corre en un contenedor desechable: sin capacidades, con el sistema de archivos en solo lectura, sin montar el directorio personal entero ni `~/.ssh`, y en la red `aegis-juez`, que solo sale a internet (sin LAN, VPN ni el propio host). El instalador crea esa red y su cortafuegos; sin ellos el juez no corre y la interfaz lo indica.
+
+**Conciencia con modelos locales (vLLM / Ollama).** Si el run usa un servidor local en la LAN, el juez necesita una excepción puntual de red para alcanzarlo sin abrir el resto de la LAN, la VPN ni el host. Añade la variable `AEGIS_JUEZ_ALLOW_LOCAL` al archivo `.env` de la raíz del proyecto con los destinos `IP:puerto` (solo TCP, separados por comas o espacios) y aplica las reglas:
+
+```bash
+# En .env: rellena con la IP y el puerto de tu servidor
+AEGIS_JUEZ_ALLOW_LOCAL=
+
+# Aplicar (o reinstalar el servicio si aún no apunta al .env)
+sudo bash contrib/juez-firewall.sh --instalar
+# En cambios posteriores de .env basta con:
+sudo systemctl restart aegis-juez-firewall.service
+```
+
+La variable viene **vacía**: sin rellenar no hay excepciones y el juez solo sale a internet. Si usas un modelo en la nube, no hace falta tocarla.
 
 La primera revisión está prevista a los **20 minutos**. Las siguientes se programan normalmente entre **12 y 20 minutos**, según el estado y el resultado anterior. Una ejecución más corta puede terminar sin revisiones, y la interfaz lo indica. Un corte produce un persist seco (el siguiente turno parte del estado en disco, no de la conversación cortada). La pausa llega tras **varios** atascos seguidos (el cuarto), no en el primero.
 
@@ -111,8 +127,10 @@ Un *harness* es el cliente que conecta el modelo con su entorno de trabajo. Aegi
 | **Kimi**                       | Cursor Agent                     | Probado (Kimi K3).                              |
 | **ChatGPT**                    | Codex CLI                        | Probado (ChatGPT 5.5).                          |
 | **Ollama**                     | Endpoint configurado (OpenCode)  | Probado (Qwen 3.8 27B).                         |
-| **vLLM**                       | Endpoint configurado (OpenCode)  | Implementado; no probado.                       |
+| **vLLM**                       | Endpoint configurado (OpenCode)  | Probado (DeepSeek V4.1 Flash; juez vía `.env`). |
 | **Otros modelos del catálogo** | Según el cliente correspondiente | No se ha validado igual.                        |
+
+La última versión se ha probado en local con **DeepSeek V4.1 Flash**, servido con vLLM.
 
 En las pruebas se han usado Claude Opus 5.5, Opus 4.8, Sonnet 4.6 y Haiku 4.5, Grok 4.7, 4.6 y 4.3, DeepSeek V4.1 Flash, Composer 2.5, Kimi K3, ChatGPT 5.5 y, mediante Ollama, Qwen 3.8 27B. La combinación más usada en los últimos runs es Cursor Agent con DeepSeek V4.1 Flash o Grok 4.7 de principal y el otro de respaldo. Con Cursor Agent las sesiones mantienen el hilo de trabajo con más continuidad: Opus 5.5 y Grok 4.7 pueden cortar algún turno por salvaguarda, y lo hacen menos a menudo que en otros clientes. El catálogo de la interfaz puede mostrar otros modelos (otras versiones de Claude, modelos Codex o gateways). Esas entradas no garantizan disponibilidad ni compatibilidad con todas las combinaciones.
 
@@ -168,7 +186,7 @@ No se ofrecen porcentajes de cuota por minuto ni una equivalencia fija entre dur
 
 Con Claude, Grok u otro proveedor remoto, el contenido que recibe el modelo se envía a ese proveedor. Puede incluir instrucciones, fragmentos de consola, hallazgos, archivos y datos del entorno auditado, según las herramientas y el contexto utilizados.
 
-Ollama y vLLM permiten configurar inferencia en infraestructura propia (**vLLM aún no probado**). Para un despliegue completamente local, todos los componentes que invoquen modelos —incluidos supervisión, revisión e informe— deben utilizar endpoints locales.
+Ollama y vLLM permiten configurar inferencia en infraestructura propia. Para un despliegue completamente local, todos los componentes que invoquen modelos —incluidos supervisión, revisión e informe— deben utilizar endpoints locales.
 
 
 | Información                                       | Tratamiento general                                                     |
@@ -287,7 +305,7 @@ sudo rm -rf /var/lib/docker /var/lib/containerd /etc/docker
 
 ### Alcance y modalidades
 
-El formulario admite IPv4, IPv6, direcciones con puerto, CIDR, URL y listas, con las restricciones de formato de cada modalidad. El **título** es el nombre visible del engagement. La nota del operador documenta exclusiones, prioridades y límites acordados.
+El formulario admite IPv4, IPv6, direcciones con puerto, CIDR, dominios (`ejemplo.com`, que se abre por HTTPS salvo que indiques `http://`), URL y listas, con las restricciones de formato de cada modalidad. El **título** es el nombre visible del engagement. La nota del operador documenta exclusiones, prioridades y límites acordados.
 
 
 | Modalidad  | Propósito                                                                                                                 |
@@ -409,7 +427,8 @@ Se ha comprobado el funcionamiento de componentes y configuraciones concretas de
 - Títulos, severidades, identidades y narrativa deben revisarse antes de compartir el informe, incluso cuando los contadores coincidan.
 - Una pausa del operador, un tope de crédito sin respaldo o un cierre forzado pueden impedir completar la revisión documental. Una espera de sesión con hora de reset reanuda el mismo run; no es un cierre.
 - Las métricas de tiempo y cuota necesitan interpretarse con su configuración y fase de ejecución. La espera de un tope de sesión no suma al tiempo de trabajo mostrado.
-- vLLM, Ollama con modelos distintos de Qwen 3.8 27B y las combinaciones que no se han probado siguen pendientes de validación.
+- Con vLLM, Aegis declara siempre un contexto de 524 288 tokens: un modelo que admita menos puede fallar en runs largos.
+- vLLM con modelos distintos de DeepSeek V4.1 Flash, Ollama con modelos distintos de Qwen 3.8 27B y las combinaciones que no se han probado siguen pendientes de validación.
 
 ## Desarrollo y contribuciones
 

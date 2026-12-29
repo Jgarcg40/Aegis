@@ -42,6 +42,7 @@ permission:
 
 Foothold web. Si hay un vector (SSRF, RCE, SQLi, auth bypass), ÚSALO.
 No nucleí infinito ni más dirs cuando ya hay un path. Actualiza `aegis-state`.
+Usa `aegis-pw` para SPAs JS, XHR/fetch y capturas PNG.
 Findings solo vuln/flag con evidencia. Cero info de banners.
 """
 
@@ -84,10 +85,11 @@ nombres si ya hay ≥8 users. No concluyas el censo por un SAMR vacío.
 
 SKILL_WEB = """# Web foothold
 
-1. Un servicio HTTP/S → fingerprint + 1 wordlist corta.
-2. Si sale vector, explotar hasta evidencia. No más superficie.
+1. Un servicio HTTP/S → fingerprint (`httpx`, `whatweb`, `wafw00f`) + 1 wordlist corta.
+   Si `wafw00f` detecta WAF/Cloudflare: baja tasa (`ffuf -rate 5 -t 5`, `nuclei -rl 5 -c 5`, `feroxbuster -L 5 -t 5`) y frena fuzzing si salen 403/429 masivos.
+2. Si sale vector, explotar hasta evidencia. No más superficie. Con cuentas de prueba o WAF activo, prioriza control de acceso/IDOR, APIs, JWT y lógica; para vectores ciegos (SSRF/XXE/RCE/XSS) usa `interactsh-client` (OAST).
 3. `aegis-state` al día. Findings solo con body/flag, no headers sueltos.
-4. HTTP: `aegis-browse URL` (guarda loot/web/). No inventes el HTML.
+4. HTTP estático: `aegis-browse URL` (guarda loot/web/). SPAs JS, XHR/fetch, cookies o capturas PNG: `aegis-pw URL [--screenshot ...] [--dump-html ...] [--json]`. No inventes el HTML.
 """
 
 SKILL_PHASE = """# Phase gate

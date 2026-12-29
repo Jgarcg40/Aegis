@@ -311,6 +311,30 @@ def _token_of(raw: str) -> str:
     return token.split()[0] if token else ""
 
 
+def extract_flag_value(text: str) -> str:
+    """Extrae el valor real de una flag desde un fichero de loot/evidencia.
+    Si el agente guardó varias líneas (p.ej. `id`, `hostname` y la flag), prioriza
+    un token wrap (`HTB{...}`) o un hash hex de 32 chars antes de caer a la 1.ª línea."""
+    lines = [ln.strip() for ln in (text or "").splitlines() if ln.strip()]
+    if not lines:
+        return ""
+    for ln in lines:
+        clean = ln.strip("`\"' ")
+        if _WRAP.fullmatch(clean):
+            return clean
+    wm = _WRAP.search(text or "")
+    if wm:
+        return wm.group(0)
+    for ln in lines:
+        clean = ln.strip("`\"' ")
+        if _HEX32.match(clean):
+            return clean.lower()
+    hm = _HEX_IN.search(text or "")
+    if hm:
+        return hm.group(1).lower()
+    return lines[0][:160]
+
+
 def _first_token(p: Path) -> str:
     try:
         if not (0 < p.stat().st_size <= 250_000):
@@ -318,7 +342,7 @@ def _first_token(p: Path) -> str:
         text = p.read_text(encoding="utf-8", errors="replace")
     except OSError:
         return ""
-    return _token_of(next((ln for ln in text.splitlines() if ln.strip()), ""))
+    return _token_of(extract_flag_value(text))
 
 
 def _disk_hex(out: Path, names: set[str]) -> set[str]:
@@ -573,8 +597,7 @@ def collect_name_tokens(
                     raw = p.read_text(encoding="utf-8", errors="replace")
                 except OSError:
                     continue
-                line = next((ln.strip() for ln in raw.splitlines() if ln.strip()), "")
-                _push_name_token(pool, p.name, line, bad)
+                _push_name_token(pool, p.name, extract_flag_value(raw), bad)
     fdir = out / "findings"
     value_fields = (
         "flag",
@@ -791,8 +814,7 @@ def _flag_value(path: Path) -> str:
         text = path.read_text(encoding="utf-8", errors="replace")
     except OSError:
         return ""
-    line = next((ln.strip() for ln in text.splitlines() if ln.strip()), "")
-    return line[:160]
+    return extract_flag_value(text)[:160]
 
 
 def _payload_files(out: Path) -> list[Path]:

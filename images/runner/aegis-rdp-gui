@@ -1,0 +1,163 @@
+#!/usr/bin/env bash
+# aegis-rdp-gui — Headless RDP session screenshot & GUI interaction helper
+# Uses Xvfb + xfreerdp3 + scrot + xdotool with collision-free X11 display
+# allocation and credential-safe /args-from file (mode 600, wiped on EXIT).
+set -euo pipefail
+
+usage() {
+  cat <<'EOF'
+Uso: aegis-rdp-gui --host <IP[:puerto]> --user <usuario> [--pass <clave> | AEGIS_RDP_PASS] [opciones]
+
+Opciones:
+  --host <h[:p]>          Host RDP objetivo (puerto por defecto 3389)
+  --user <u>              Usuario RDP
+  --pass <p>              Contraseña RDP (recomendado: variable env AEGIS_RDP_PASS)
+  --domain <d>            Dominio opcional
+  --size <WxH>            Resolución (defecto: 1280x800)
+  --wait <seg>            Espera inicial tras conectar (defecto: 8)
+  --screenshot <ruta>     PNG inicial (defecto: /tmp/rdp-screen.png)
+  --key <tecla>           Tecla xdotool opcional tras captura inicial (ej: Return, Super_L+r)
+  --type <texto>          Texto a teclear opcional tras --key
+  --after-wait <seg>      Espera tras acción antes de segunda captura (defecto: 4)
+  --after-screenshot <p>  PNG tras acción (si se indicó --key o --type)
+  --drive <dir>           Compartir directorio local como unidad RDP opcional
+EOF
+}
+
+HOST=""
+USER_RDP=""
+PASS_RDP="${AEGIS_RDP_PASS:-}"
+DOMAIN=""
+SIZE="1280x800"
+WAIT_INIT=8
+SHOT="/tmp/rdp-screen.png"
+KEY_SEQ=""
+TYPE_TEXT=""
+AFTER_WAIT=4
+AFTER_SHOT=""
+DRIVE_DIR=""
+
+while [[ $# -gt 0 ]]; do
+  case "$1" in
+    --host) HOST="$2"; shift 2 ;;
+    --user) USER_RDP="$2"; shift 2 ;;
+    --pass) PASS_RDP="$2"; shift 2 ;;
+    --domain) DOMAIN="$2"; shift 2 ;;
+    --size) SIZE="$2"; shift 2 ;;
+    --wait) WAIT_INIT="$2"; shift 2 ;;
+    --screenshot) SHOT="$2"; shift 2 ;;
+    --key) KEY_SEQ="$2"; shift 2 ;;
+    --type) TYPE_TEXT="$2"; shift 2 ;;
+    --after-wait) AFTER_WAIT="$2"; shift 2 ;;
+    --after-screenshot) AFTER_SHOT="$2"; shift 2 ;;
+    --drive) DRIVE_DIR="$2"; shift 2 ;;
+    -h|--help) usage; exit 0 ;;
+    *) echo "aegis-rdp-gui: opción desconocida: $1" >&2; usage >&2; exit 2 ;;
+  esac
+done
+
+if [[ -z "$HOST" || -z "$USER_RDP" ]]; then
+  echo "aegis-rdp-gui: --host y --user son obligatorios" >&2
+  usage >&2
+  exit 2
+fi
+
+pick_display() {
+  local d
+  for d in $(seq 60 120); do
+    if [[ ! -e "/tmp/.X11-unix/X${d}" && ! -e "/tmp/.X${d}-lock" ]]; then
+      echo "$d"
+      return 0
+    fi
+  done
+  return 1
+}
+
+DISP_NUM="$(pick_display)" || { echo "aegis-rdp-gui: sin display X11 libre (60..120)" >&2; exit 1; }
+export DISPLAY=":${DISP_NUM}"
+XVFB_PID=""
+RDP_PID=""
+ARGS_FILE="$(umask 077; mktemp /tmp/aegis-rdp-args.XXXXXX)"
+XVFB_LOG="$(umask 077; mktemp /tmp/aegis-xvfb.XXXXXX)"
+RDP_LOG="$(umask 077; mktemp /tmp/aegis-rdp.XXXXXX)"
+
+cleanup() {
+  [[ -n "$RDP_PID" ]] && kill "$RDP_PID" 2>/dev/null || true
+  [[ -n "$XVFB_PID" ]] && kill "$XVFB_PID" 2>/dev/null || true
+  wait "$RDP_PID" 2>/dev/null || true
+  wait "$XVFB_PID" 2>/dev/null || true
+  rm -f "$ARGS_FILE" "$XVFB_LOG" "$RDP_LOG"
+}
+trap cleanup EXIT
+
+Xvfb "$DISPLAY" -screen 0 "${SIZE}x24" -nolisten tcp >"$XVFB_LOG" 2>&1 &
+XVFB_PID=$!
+sleep 1
+
+if ! kill -0 "$XVFB_PID" 2>/dev/null; then
+  echo "aegis-rdp-gui: Xvfb no pudo arrancar:" >&2
+  cat "$XVFB_LOG" >&2 || true
+  exit 1
+fi
+
+RDP_BIN="xfreerdp3"
+command -v "$RDP_BIN" >/dev/null 2>&1 || RDP_BIN="xfreerdp"
+
+# Escribir argumentos (incluyendo /p:) en fichero temporal 600 para no exponer clave en ps
+{
+  printf '/v:%s\n' "$HOST"
+  printf '/u:%s\n' "$USER_RDP"
+  printf '/size:%s\n' "$SIZE"
+  printf '/cert:ignore\n'
+  printf '+clipboard\n'
+  printf '/log-level:WARN\n'
+  [[ -n "$PASS_RDP" ]] && printf '/p:%s\n' "$PASS_RDP"
+  [[ -n "$DOMAIN" ]] && printf '/d:%s\n' "$DOMAIN"
+  [[ -n "$DRIVE_DIR" ]] && printf '/drive:share,%s\n' "$DRIVE_DIR"
+} >"$ARGS_FILE"
+
+RDP_HELP="$("$RDP_BIN" /help 2>&1 || true)"
+if grep -q '/args-from:' <<<"$RDP_HELP"; then
+  "$RDP_BIN" "/args-from:file:${ARGS_FILE}" >"$RDP_LOG" 2>&1 &
+else
+  # Fallback para xfreerdp2 sin /args-from
+  RDP_ARGS=("/v:${HOST}" "/u:${USER_RDP}" "/size:${SIZE}" "/cert:ignore" "+clipboard" "/log-level:WARN")
+  [[ -n "$PASS_RDP" ]] && RDP_ARGS+=("/p:${PASS_RDP}")
+  [[ -n "$DOMAIN" ]] && RDP_ARGS+=("/d:${DOMAIN}")
+  [[ -n "$DRIVE_DIR" ]] && RDP_ARGS+=("/drive:share,${DRIVE_DIR}")
+  "$RDP_BIN" "${RDP_ARGS[@]}" >"$RDP_LOG" 2>&1 &
+fi
+RDP_PID=$!
+
+sleep "$WAIT_INIT"
+
+if ! kill -0 "$RDP_PID" 2>/dev/null; then
+  echo "aegis-rdp-gui: sesión RDP cerrada antes de la captura:" >&2
+  tail -n 30 "$RDP_LOG" >&2 || true
+  exit 1
+fi
+
+mkdir -p "$(dirname "$SHOT")"
+scrot -o "$SHOT"
+echo "aegis-rdp-gui: captura inicial guardada en $SHOT"
+
+if [[ -n "$KEY_SEQ" || -n "$TYPE_TEXT" ]]; then
+  WIN_ID=$(xdotool search --onlyvisible --class "FreeRDP" 2>/dev/null | head -n 1 || true)
+  if [[ -n "$WIN_ID" ]]; then
+    xdotool windowactivate --sync "$WIN_ID" 2>/dev/null || true
+  fi
+  if [[ -n "$KEY_SEQ" ]]; then
+    xdotool key --clearmodifiers "$KEY_SEQ"
+    sleep 1
+  fi
+  if [[ -n "$TYPE_TEXT" ]]; then
+    xdotool type --delay 30 "$TYPE_TEXT"
+    xdotool key Return
+  fi
+  sleep "$AFTER_WAIT"
+  if [[ -n "$AFTER_SHOT" ]]; then
+    mkdir -p "$(dirname "$AFTER_SHOT")"
+    scrot -o "$AFTER_SHOT"
+    echo "aegis-rdp-gui: captura posterior guardada en $AFTER_SHOT"
+  fi
+fi

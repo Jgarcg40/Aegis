@@ -1,0 +1,232 @@
+#!/usr/bin/env python3
+"""aegis-pw — Headless Chromium/Playwright CLI for web SPA inspection & screenshots.
+
+Uses --no-sandbox and --disable-dev-shm-usage automatically so it works reliably
+inside the hardened Aegis Docker runner (root, --cap-drop ALL, 64MB /dev/shm).
+"""
+from __future__ import annotations
+
+import argparse
+import json
+import os
+from pathlib import Path
+from typing import Any
+
+os.environ.setdefault("PLAYWRIGHT_BROWSERS_PATH", "/opt/ms-playwright")
+
+from playwright.sync_api import TimeoutError as PlaywrightTimeoutError, sync_playwright  # noqa: E402
+
+
+def parse_headers(items: list[str]) -> dict[str, str]:
+    headers: dict[str, str] = {}
+    for item in items:
+        if ":" not in item:
+            raise SystemExit(f"aegis-pw: cabecera inválida (usa 'Nombre: Valor'): {item}")
+        k, v = item.split(":", 1)
+        headers[k.strip()] = v.strip()
+    return headers
+
+
+def main() -> int:
+    ap = argparse.ArgumentParser(
+        prog="aegis-pw",
+        description="Renderiza una URL con Playwright+Chromium headless (SPA, XHR, DOM, cookies, capturas).",
+    )
+    ap.add_argument("url", help="URL objetivo (http:// o https://)")
+    ap.add_argument("--wait-until", default="networkidle", choices=["load", "domcontentloaded", "networkidle", "commit"])
+    ap.add_argument("--wait", type=int, default=500, help="Espera extra en ms tras cargar (defecto: 500)")
+    ap.add_argument("--timeout", type=int, default=30000, help="Timeout de carga inicial en ms (defecto: 30000)")
+    ap.add_argument("--idle-timeout", type=int, default=8000, help="Timeout de networkidle en ms tras DOM listo (defecto: 8000)")
+    ap.add_argument("--screenshot", help="Guardar captura PNG en esta ruta")
+    ap.add_argument("--full-page", action="store_true", help="Captura de página completa (junto a --screenshot)")
+    ap.add_argument("--dump-html", help="Guardar HTML renderizado (DOM tras JS) en esta ruta")
+    ap.add_argument("--cookies-in", help="Cargar cookies desde JSON (formato Playwright) antes de navegar")
+    ap.add_argument("--cookies-out", help="Guardar cookies resultantes en JSON")
+    ap.add_argument("--header", action="append", default=[], help="Cabecera HTTP extra ('Nombre: Valor'), repetible")
+    ap.add_argument("--user-agent", help="User-Agent personalizado")
+    ap.add_argument("--eval", dest="eval_js", help="Expresión JS a evaluar tras renderizar")
+    ap.add_argument("--viewport", default="1280x800", help="Tamaño viewport WxH (defecto: 1280x800)")
+    ap.add_argument("--strict-tls", action="store_true", help="No ignorar errores de certificado TLS")
+    ap.add_argument("--json", action="store_true", help="Imprimir salida estructurada en JSON")
+    args = ap.parse_args()
+
+    if not args.url.startswith(("http://", "https://")):
+        raise SystemExit("aegis-pw: la URL debe empezar por http:// o https://")
+
+    try:
+        vw, vh = (int(x) for x in args.viewport.lower().split("x", 1))
+    except Exception:
+        raise SystemExit(f"aegis-pw: viewport inválido: {args.viewport}")
+
+    extra_headers = parse_headers(args.header)
+    console_msgs: list[dict[str, str]] = []
+    page_errors: list[str] = []
+    xhr_requests: list[dict[str, Any]] = []
+    doc_status: list[int] = []
+
+    launch_args = [
+        "--no-sandbox",
+        "--disable-setuid-sandbox",
+        "--disable-dev-shm-usage",
+        "--disable-gpu",
+    ]
+
+    with sync_playwright() as p:
+        browser = p.chromium.launch(headless=True, args=launch_args)
+        try:
+            ctx_kwargs: dict[str, Any] = {
+                "ignore_https_errors": not args.strict_tls,
+                "viewport": {"width": vw, "height": vh},
+            }
+            if extra_headers:
+                ctx_kwargs["extra_http_headers"] = extra_headers
+            if args.user_agent:
+                ctx_kwargs["user_agent"] = args.user_agent
+
+            context = browser.new_context(**ctx_kwargs)
+
+            if args.cookies_in:
+                raw_cookies = json.loads(Path(args.cookies_in).read_text(encoding="utf-8"))
+                if isinstance(raw_cookies, list) and raw_cookies:
+                    context.add_cookies(raw_cookies)
+
+            page = context.new_page()
+            page.on("console", lambda msg: console_msgs.append({"type": msg.type, "text": msg.text[:300]}))
+            page.on("pageerror", lambda err: page_errors.append(str(err)[:300]))
+
+            def on_response(resp: Any) -> None:
+                try:
+                    req = resp.request
+                    if req.resource_type == "document":
+                        doc_status.append(resp.status)
+                    if req.resource_type in ("xhr", "fetch", "document"):
+                        xhr_requests.append(
+                            {
+                                "type": req.resource_type,
+                                "method": req.method,
+                                "status": resp.status,
+                                "url": resp.url,
+                            }
+                        )
+                except Exception:
+                    pass
+
+            page.on("response", on_response)
+
+            nav_warning: str | None = None
+            if args.wait_until == "networkidle":
+                # Carga inicial hasta domcontentloaded + espera acotada de networkidle
+                # para no quemar 30s en SPAs con WebSockets o polling continuo.
+                resp = page.goto(args.url, wait_until="domcontentloaded", timeout=args.timeout)
+                try:
+                    page.wait_for_load_state("networkidle", timeout=min(args.idle_timeout, args.timeout))
+                except PlaywrightTimeoutError:
+                    nav_warning = "networkidle timeout (posible WebSocket/polling); continuando con DOM cargado"
+            else:
+                resp = page.goto(args.url, wait_until=args.wait_until, timeout=args.timeout)
+
+            if args.wait > 0:
+                page.wait_for_timeout(args.wait)
+
+            html = page.content()
+            if args.dump_html:
+                out_html = Path(args.dump_html)
+                out_html.parent.mkdir(parents=True, exist_ok=True)
+                out_html.write_text(html, encoding="utf-8")
+
+            if args.screenshot:
+                out_png = Path(args.screenshot)
+                out_png.parent.mkdir(parents=True, exist_ok=True)
+                page.screenshot(path=str(out_png), full_page=args.full_page)
+
+            cookies = context.cookies()
+            if args.cookies_out:
+                out_ck = Path(args.cookies_out)
+                out_ck.parent.mkdir(parents=True, exist_ok=True)
+                out_ck.write_text(json.dumps(cookies, indent=2, ensure_ascii=False), encoding="utf-8")
+
+            dom_info = page.evaluate(
+                """() => {
+                    const links = Array.from(document.querySelectorAll('a[href]'))
+                        .map(a => a.href).filter(Boolean).slice(0, 60);
+                    const forms = Array.from(document.querySelectorAll('form')).map(f => ({
+                        action: f.action || '',
+                        method: (f.method || 'GET').toUpperCase(),
+                        inputs: Array.from(f.querySelectorAll('input,select,textarea'))
+                            .map(i => ({name: i.name || i.id || '', type: i.type || i.tagName.toLowerCase()}))
+                    })).slice(0, 20);
+                    const text = (document.body && document.body.innerText ? document.body.innerText : '').trim();
+                    return {links: [...new Set(links)], forms, text_preview: text.slice(0, 1500)};
+                }"""
+            )
+
+            eval_result = None
+            if args.eval_js:
+                eval_result = page.evaluate(args.eval_js)
+
+            status_code = resp.status if resp else (doc_status[-1] if doc_status else None)
+            result: dict[str, Any] = {
+                "url": args.url,
+                "final_url": page.url,
+                "status": status_code,
+                "title": page.title(),
+                "html_bytes": len(html.encode("utf-8")),
+                "cookies_count": len(cookies),
+                "cookies": [{"name": c.get("name"), "domain": c.get("domain"), "httpOnly": c.get("httpOnly"), "secure": c.get("secure")} for c in cookies],
+                "requests": xhr_requests[:100],
+                "links": dom_info["links"],
+                "forms": dom_info["forms"],
+                "console": console_msgs[:50],
+                "page_errors": page_errors[:20],
+                "text_preview": dom_info["text_preview"],
+            }
+            if nav_warning:
+                result["warning"] = nav_warning
+            if args.eval_js:
+                result["eval"] = eval_result
+            if args.screenshot:
+                result["screenshot"] = args.screenshot
+            if args.dump_html:
+                result["dump_html"] = args.dump_html
+        finally:
+            browser.close()
+
+    if args.json:
+        print(json.dumps(result, indent=2, ensure_ascii=False))
+        return 0
+
+    print(f"URL:    {result['final_url']} (status={result['status']})")
+    if nav_warning:
+        print(f"Aviso:  {nav_warning}")
+    print(f"Title:  {result['title'] or '(sin título)'}")
+    print(f"DOM:    {result['html_bytes']} bytes | Cookies: {result['cookies_count']} | Links: {len(result['links'])} | Forms: {len(result['forms'])}")
+    if result["requests"]:
+        print("\n--- Document / XHR / Fetch ---")
+        for r in result["requests"][:25]:
+            print(f"  [{r['status']}] {r['method']} ({r['type']}) {r['url']}")
+    if result["forms"]:
+        print("\n--- Forms ---")
+        for f in result["forms"][:10]:
+            ins = ", ".join(f"{i['name']}:{i['type']}" for i in f["inputs"])
+            print(f"  {f['method']} {f['action']} [{ins}]")
+    if result["console"] or result["page_errors"]:
+        print("\n--- Console / Page Errors ---")
+        for c in result["console"][:15]:
+            print(f"  [{c['type']}] {c['text']}")
+        for e in result["page_errors"][:10]:
+            print(f"  [pageerror] {e}")
+    if args.eval_js:
+        print("\n--- Eval ---")
+        print(json.dumps(result["eval"], indent=2, ensure_ascii=False))
+    if result["text_preview"]:
+        print("\n--- Visible Text Preview ---")
+        print(result["text_preview"][:800])
+    if args.screenshot:
+        print(f"\nScreenshot: {args.screenshot}")
+    if args.dump_html:
+        print(f"HTML dump:  {args.dump_html}")
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

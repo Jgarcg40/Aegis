@@ -142,8 +142,8 @@ def resolve_ssh_launch(
             return "", None
         raise SshJumpError("target vacío: sin SSH hace falta una IP")
     targets = parse_targets(spec)
-    if not has_ip_target(targets):
-        raise SshJumpError("sin SSH el Target tiene que incluir una IP (IPv4/IPv6, IP:puerto o CIDR)")
+    if not has_ip_target(targets) and not any(t.kind == "url" for t in targets):
+        raise SshJumpError("sin SSH el Target tiene que incluir una IP (IPv4/IPv6, IP:puerto, CIDR) o URL/dominio")
     return spec, None
 
 

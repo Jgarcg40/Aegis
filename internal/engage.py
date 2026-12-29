@@ -23,6 +23,10 @@ from pathlib import Path
 from typing import Any, Callable
 
 try:
+    from aegis_sessioncap import PROVIDER_BLOCK_RX
+except ImportError:  # host: paquete internal
+    from internal.sessioncap import PROVIDER_BLOCK_RX
+try:
     from flagspec import (
         NOT_FLAGS,
         no_es_flag,
@@ -1320,14 +1324,35 @@ def _slash16(ip: str) -> str:
 
 
 def runner_reachable(ip: str, targets: list[str]) -> bool:
-    """Ruteable desde el runner: el target o la misma /16. RFC1918 ajena = túnel."""
+    """Ruteable desde el runner: el target (IP o dominio resuelto) o la misma /16. RFC1918 ajena = túnel."""
+    import socket
+    from urllib.parse import urlparse
+
     ip = (ip or "").split("/")[0].strip()
     if not ip:
         return True
     for raw in targets:
-        t = str(raw).split("/")[0].strip()
-        if ip == t or _slash16(ip) == _slash16(t):
+        raw_s = str(raw or "").strip()
+        if "://" in raw_s:
+            host = (urlparse(raw_s).hostname or "").strip()
+        else:
+            host = raw_s.split("/")[0].strip()
+            if host.count(":") == 1:
+                host = host.split(":", 1)[0]
+        if not host:
+            continue
+        if ip == host or _slash16(ip) == _slash16(host):
             return True
+        try:
+            ipaddress.ip_address(host)
+        except ValueError:
+            try:
+                for info in socket.getaddrinfo(host, None, type=socket.SOCK_STREAM):
+                    rip = str(info[4][0]).split("%", 1)[0]
+                    if ip == rip or _slash16(ip) == _slash16(rip):
+                        return True
+            except OSError:
+                pass
     if _rfc1918(ip):
         return False
     return True
@@ -2484,8 +2509,10 @@ def _is_codex_cyber_event(obj: dict[str, Any] | None, raw: str) -> bool:
     return False
 
 
-def _is_anthropic_api_block(raw: str) -> bool:
-    """Corte de Anthropic en Cursor. No viene como api_refusal."""
+def _is_provider_api_block(raw: str) -> bool:
+    """Corte del proveedor en Cursor (Anthropic, GLM, DeepSeek, Grok…). No viene como api_refusal."""
+    if PROVIDER_BLOCK_RX.search(raw or ""):
+        return True
     low = (raw or "").lower()
     if "request blocked by anthropic" in low:
         return True
@@ -2495,7 +2522,7 @@ def _is_anthropic_api_block(raw: str) -> bool:
 
 
 def _line_is_refuse(obj: dict[str, Any] | None, raw: str) -> bool:
-    if _is_anthropic_api_block(raw):
+    if _is_provider_api_block(raw):
         return True
     if _is_codex_cyber_event(obj, raw):
         return True

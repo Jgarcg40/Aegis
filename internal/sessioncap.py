@@ -53,6 +53,14 @@ REFUSAL_RX = re.compile(
     re.I,
 )
 
+# Cursor: el proveedor bloquea la petición. Solo la línea de error del CLI, no un
+# «request blocked» que salga en la respuesta de un WAF.
+PROVIDER_BLOCK_RX = re.compile(
+    r"^\s*(?:\S+Z\s+)?ActionRequiredError:[^\n]*"
+    r"(?:request blocked|usage guidelines|usage policy|less sensitive prompt)",
+    re.I | re.M,
+)
+
 PROVIDER_RATE_RX = re.compile(
     r"rate limit reached|"
     r"too many requests|"
@@ -294,7 +302,7 @@ def _blocked_rate_event(text: str) -> int | bool:
 
 
 def _is_refusal(text: str) -> bool:
-    return bool(REFUSAL_RX.search(text or ""))
+    return bool(REFUSAL_RX.search(text or "") or PROVIDER_BLOCK_RX.search(text or ""))
 
 
 def _provider_rate_error(text: str) -> bool:

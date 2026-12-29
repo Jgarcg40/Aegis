@@ -950,7 +950,7 @@ def execute(
         "  websearch: allow\n"
         f"  task: {task_perm}\n"
         "  question: deny\n"
-        "---\n\n" + agents_md(mode, grok_safe=grok_safe, ctf=ctf, inbox=has_inbox),
+        "---\n\n" + agents_md(mode, grok_safe=grok_safe, ctf=ctf, exploit_mgmt=exploit_mgmt, inbox=has_inbox),
         encoding="utf-8",
     )
 
@@ -1108,6 +1108,12 @@ def execute(
             xdg_data_home=staged.xdg_data_home if staged else None,
             backup_harness=backup_harness if backup_model else "",
             backup_model=backup_model,
+            opencode_endpoint=resolved.endpoint if resolved.spec.provider in {"vllm", "ollama"} else "",
+            backup_opencode_endpoint=(
+                backup_resolved.endpoint
+                if backup_resolved and backup_resolved.spec.provider in {"vllm", "ollama"}
+                else ""
+            ),
         )
         # Sin elegir: activa en un run nuevo; al retomar, la que tenía el run original
         if conciencia is None:

@@ -5,6 +5,7 @@ import os
 from dataclasses import dataclass
 from pathlib import Path
 from urllib.parse import urlparse, urlunparse
+from urllib.request import Request, urlopen
 
 from internal.auth import has_provider, host_auth_path, load_auth
 from internal.config import Config, ModelSpec
@@ -68,6 +69,8 @@ def resolve_model(
             model=model,
             endpoint=ep,
             env_keys=spec.env_keys,
+            context=spec.context,
+            api=spec.api,
         ),
         opencode_id=f"{provider}/{model}",
         endpoint=ep,
@@ -151,6 +154,66 @@ def rewrite_loopback_for_bridge(endpoint: str) -> str:
     )
 
 
+VLLM_DEFAULT_CONTEXT = 524288
+VLLM_MAX_CONTEXT = 524288
+VLLM_DEFAULT_OUTPUT = 32768
+
+
+def _extract_model_context(item: dict) -> int:
+    if not isinstance(item, dict):
+        return 0
+    caps = item.get("capabilities") if isinstance(item.get("capabilities"), dict) else {}
+    limits = caps.get("limits") if isinstance(caps.get("limits"), dict) else {}
+    for raw in (
+        item.get("max_model_len"),
+        item.get("context_length"),
+        limits.get("context_window"),
+    ):
+        try:
+            val = int(raw or 0)
+        except (TypeError, ValueError):
+            val = 0
+        if val >= 1024:
+            return val
+    return 0
+
+
+def _probe_vllm_context(endpoint: str, model: str, *, timeout: float = 2.0) -> int:
+    """Consulta GET {endpoint}/models para detectar max_model_len real del servidor."""
+    ep = (endpoint or "").rstrip("/")
+    if not ep:
+        return 0
+    url = ep if ep.endswith("/models") else f"{ep}/models"
+    try:
+        req = Request(url, headers={"Accept": "application/json"})
+        with urlopen(req, timeout=timeout) as resp:
+            data = json.loads(resp.read().decode("utf-8", errors="replace"))
+    except Exception:
+        return 0
+    items = data.get("data") if isinstance(data, dict) else None
+    if not isinstance(items, list) or not items:
+        return 0
+    for it in items:
+        if isinstance(it, dict) and str(it.get("id") or "") == model:
+            ctx = _extract_model_context(it)
+            if ctx:
+                return ctx
+    if len(items) == 1 and isinstance(items[0], dict):
+        return _extract_model_context(items[0])
+    return 0
+
+
+def _resolve_vllm_limits(resolved: ResolvedModel) -> dict[str, int]:
+    """Ventana de contexto para vLLM: override explícito > /v1/models (tope 524K) > 524K."""
+    if resolved.spec.context >= 1024:
+        ctx = resolved.spec.context
+    else:
+        detected = _probe_vllm_context(resolved.endpoint, resolved.spec.model)
+        ctx = min(detected, VLLM_MAX_CONTEXT) if detected >= 1024 else VLLM_DEFAULT_CONTEXT
+    out = min(VLLM_DEFAULT_OUTPUT, max(1024, ctx // 4))
+    return {"context": ctx, "output": out}
+
+
 def opencode_config(resolved: ResolvedModel, command_timeout_ms: int) -> dict:
     provider = resolved.spec.provider
     model = resolved.spec.model
@@ -218,26 +281,34 @@ def opencode_config(resolved: ResolvedModel, command_timeout_ms: int) -> dict:
         "server": {"hostname": "127.0.0.1"},
     }
     if provider == "vllm":
+        npm_pkg = "@ai-sdk/openai-compatible" if resolved.spec.api == "chat" else "@ai-sdk/openai"
         cfg["provider"] = {
             "vllm": {
-                "npm": "@ai-sdk/openai",
+                "npm": npm_pkg,
                 "name": "vllm (Aegis)",
                 "options": {"baseURL": resolved.endpoint, "apiKey": "local"},
                 "models": {
                     model: {
                         "name": model,
-                        "limit": {"context": 524288, "output": 32768},
+                        "limit": _resolve_vllm_limits(resolved),
                     }
                 },
             }
         }
     elif provider == "ollama":
+        model_entry: dict = {"name": model}
+        if resolved.spec.context >= 1024:
+            ctx = resolved.spec.context
+            model_entry["limit"] = {
+                "context": ctx,
+                "output": min(VLLM_DEFAULT_OUTPUT, max(1024, ctx // 4)),
+            }
         cfg["provider"] = {
             provider: {
                 "npm": "@ai-sdk/openai-compatible",
                 "name": f"{provider} (Aegis)",
                 "options": {"baseURL": resolved.endpoint},
-                "models": {model: {"name": model}},
+                "models": {model: model_entry},
             }
         }
     elif resolved.auth_via == "api-key" and provider == "xai" and resolved.env:

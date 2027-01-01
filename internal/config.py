@@ -18,6 +18,8 @@ class ModelSpec:
     model: str
     endpoint: str = ""
     env_keys: list[str] = field(default_factory=list)
+    context: int = 0
+    api: str = ""
 
     @property
     def opencode_id(self) -> str:
@@ -112,6 +114,8 @@ def load_config(path: Path | None = None) -> Config:
                 model=str(spec.get("model", "")),
                 endpoint=str(spec.get("endpoint", "")),
                 env_keys=list(spec.get("env_keys") or []),
+                context=int(spec.get("context") or 0),
+                api=str(spec.get("api") or "").strip().lower(),
             )
 
     port_range = raw.get("serve_port_range") or [41000, 41999]

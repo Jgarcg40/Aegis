@@ -427,7 +427,7 @@ Se ha comprobado el funcionamiento de componentes y configuraciones concretas de
 - Títulos, severidades, identidades y narrativa deben revisarse antes de compartir el informe, incluso cuando los contadores coincidan.
 - Una pausa del operador, un tope de crédito sin respaldo o un cierre forzado pueden impedir completar la revisión documental. Una espera de sesión con hora de reset reanuda el mismo run; no es un cierre.
 - Las métricas de tiempo y cuota necesitan interpretarse con su configuración y fase de ejecución. La espera de un tope de sesión no suma al tiempo de trabajo mostrado.
-- Con vLLM, Aegis declara siempre un contexto de 524 288 tokens: un modelo que admita menos puede fallar en runs largos.
+- Con vLLM, Aegis pregunta al servidor el contexto del modelo. Si no responde, supone 524 288 tokens, y un modelo que admita menos puede fallar en runs largos; en ese caso, fija `context` en la entrada del modelo de `aegis.yaml`.
 - vLLM con modelos distintos de DeepSeek V4.1 Flash, Ollama con modelos distintos de Qwen 3.8 27B y las combinaciones que no se han probado siguen pendientes de validación.
 
 ## Desarrollo y contribuciones
